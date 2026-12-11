@@ -1,1263 +1,665 @@
 #!/usr/bin/env python3
 """
-veropkg - Veronic Linux Package Manager
-Version 0.3.0
+test_veropkg.py — Test suite for veropkg.
+
+Run:
+    python -m pytest tests/test_veropkg.py -v
+    # or
+    python tests/test_veropkg.py
 """
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import io
 import json
-import logging
 import os
-import re
-import shutil
-import ssl
 import sys
 import tarfile
 import tempfile
-import urllib.error
-import urllib.request
-from datetime import datetime, timezone
+import unittest
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Callable, Iterator, Optional
+from unittest.mock import MagicMock, patch
 
-try:
-    import fcntl
-    HAS_FCNTL = True
-except ImportError:
-    HAS_FCNTL = False
+# Ensure local veropkg is imported instead of any system-wide install.
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
-try:
-    from packaging import version
-    from packaging.specifiers import InvalidSpecifier, SpecifierSet
-except ImportError:
-    print("Missing dependency: python-packaging")
-    print("  pip install packaging")
-    sys.exit(1)
-
-__version__ = "0.3.0"
+import veropkg as vp  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# Paths & Limits
+# Shared fixtures & helpers
 # ---------------------------------------------------------------------------
 
-ROOT            = Path("./veropkg_data")
-CACHE_DIR       = ROOT / "cache"
-DB_DIR          = ROOT / "db"
-TRANSACTION_DIR = ROOT / "transactions"
-LOCKFILE        = ROOT / "veropkg.lock"
-
-INSTALLED_DB = DB_DIR / "installed.json"
-FILES_DB     = DB_DIR / "files.json"
-REPO_DB      = DB_DIR / "repo.json"
-
-SYSTEM_ROOT  = Path(os.environ.get("VEROPKG_ROOT", str(ROOT / "system")))
-SANDBOX_HOME = Path.home() / ".local/share/veronic_apps"
-
-REPO_URL = "https://repo.veronic.linux/packages.json"
-
-MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024   # 512 MB per package
-MAX_REPO_BYTES     = 10  * 1024 * 1024   # 10 MB repo index
-CHUNK_SIZE         = 65536
-META_FILENAME      = ".vero-meta.json"
-
-_PKG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._+\-]*$")
-_DEP_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._+\-]*)\s*(.*)$")
-
-DEFAULT_REPO: dict[str, dict[str, Any]] = {
-    "glibc":   {"version": "2.38",  "deps": [],                    "url": "demo", "sha256": "demo"},
-    "wayland": {"version": "1.22",  "deps": ["glibc"],             "url": "demo", "sha256": "demo"},
-    "mesa":    {"version": "24.0",  "deps": ["glibc", "wayland"],  "url": "demo", "sha256": "demo"},
-    "firefox": {"version": "123.0", "deps": ["mesa"],              "url": "demo", "sha256": "demo"},
+REPO: dict[str, dict[str, Any]] = {
+    "glibc":      {"version": "2.38",  "deps": [],                   "url": "demo", "sha256": "demo"},
+    "wayland":    {"version": "1.22",  "deps": ["glibc"],            "url": "demo", "sha256": "demo"},
+    "mesa":       {"version": "24.0",  "deps": ["glibc", "wayland"], "url": "demo", "sha256": "demo"},
+    "firefox":    {"version": "123.0", "deps": ["mesa"],             "url": "demo", "sha256": "demo"},
+    "standalone": {"version": "1.0",   "deps": [],                   "url": "demo", "sha256": "demo"},
 }
 
-log = logging.getLogger("veropkg")
-
-# ---------------------------------------------------------------------------
-# Exceptions
-# ---------------------------------------------------------------------------
-
-
-class VeroPkgError(Exception):
-    pass
-
-
-class DependencyError(VeroPkgError):
-    pass
+_PATH_ATTRS = (
+    "ROOT",
+    "CACHE_DIR",
+    "DB_DIR",
+    "TRANSACTION_DIR",
+    "LOCKFILE",
+    "INSTALLED_DB",
+    "FILES_DB",
+    "REPO_DB",
+    "SYSTEM_ROOT",
+)
 
 
-class SecurityError(VeroPkgError):
-    pass
-
-
-class ChecksumError(SecurityError):
-    pass
-
-
-class FileConflictError(VeroPkgError):
-    pass
-
-
-class PackageNotFoundError(VeroPkgError):
-    pass
-
-
-class ValidationError(VeroPkgError):
-    pass
-
-
-class NetworkError(VeroPkgError):
-    pass
-
-
-class LockError(VeroPkgError):
-    pass
-
-
-# ---------------------------------------------------------------------------
-# Input, Path & Crypto Helpers
-# ---------------------------------------------------------------------------
-
-
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def validate_package_name(name: str) -> str:
-    if not name:
-        raise ValidationError("Package name cannot be empty.")
-    if len(name) > 128:
-        raise ValidationError(f"Package name too long ({len(name)} chars, max 128): {name!r}")
-    if not _PKG_RE.match(name):
-        raise ValidationError(
-            f"Invalid package name: {name!r}. "
-            "Must start with alphanumeric and contain only [a-zA-Z0-9._+-]."
-        )
-    return name
-
-
-def parse_dep_spec(dep_spec: str) -> tuple[str, Optional[SpecifierSet]]:
-    match = _DEP_RE.match(dep_spec.strip())
-    if not match:
-        raise ValidationError(f"Invalid dependency specification: {dep_spec!r}")
-    dep_name = validate_package_name(match.group(1))
-    spec_str = match.group(2).strip()
-    if not spec_str:
-        return dep_name, None
+@contextmanager
+def isolated_veropkg_paths(base: Path, init_dirs: bool = True) -> Iterator[Path]:
+    """Temporarily point all veropkg path globals at *base* and restore on exit."""
+    original = {attr: getattr(vp, attr) for attr in _PATH_ATTRS}
+    vp.ROOT = base
+    vp.CACHE_DIR = base / "cache"
+    vp.DB_DIR = base / "db"
+    vp.TRANSACTION_DIR = base / "transactions"
+    vp.LOCKFILE = base / "veropkg.lock"
+    vp.INSTALLED_DB = vp.DB_DIR / "installed.json"
+    vp.FILES_DB = vp.DB_DIR / "files.json"
+    vp.REPO_DB = vp.DB_DIR / "repo.json"
+    vp.SYSTEM_ROOT = base / "system"
+    if init_dirs:
+        vp.ensure_dirs()
     try:
-        return dep_name, SpecifierSet(spec_str)
-    except InvalidSpecifier as exc:
-        raise ValidationError(f"Invalid version specifier in {dep_spec!r}: {exc}") from exc
+        yield base
+    finally:
+        for attr, value in original.items():
+            setattr(vp, attr, value)
 
 
-def ensure_dirs() -> None:
-    for d in (CACHE_DIR, DB_DIR, TRANSACTION_DIR, SYSTEM_ROOT):
-        d.mkdir(parents=True, exist_ok=True)
-    for path, default in ((INSTALLED_DB, {}), (FILES_DB, {}), (REPO_DB, DEFAULT_REPO)):
-        if not path.exists():
-            atomic_save_json(path, default)
+class IsolatedVeroPkgTestCase(unittest.TestCase):
+    """Base TestCase providing an isolated temporary veropkg root."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.base_dir = Path(self._tmpdir.name)
+        ctx = isolated_veropkg_paths(self.base_dir, init_dirs=True)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
 
 
-def atomic_save_json(path: Union[Path, str], data: dict[str, Any]) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", delete=False, dir=target.parent, suffix=".tmp"
-    ) as tmp:
-        json.dump(data, tmp, indent=4)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_name = tmp.name
-    os.replace(tmp_name, target)
+def build_tar_gz(tar_path: Path, populate: Callable[[tarfile.TarFile], None]) -> Path:
+    """Create a `.tar.gz` at *tar_path* using *populate* and return *tar_path*."""
+    with tarfile.open(tar_path, "w:gz") as tar:
+        populate(tar)
+    return tar_path
 
 
-def load_json(path: Union[Path, str]) -> dict[str, Any]:
-    p = Path(path)
-    if not p.exists():
-        return {}
-    with open(p, encoding="utf-8") as f:
-        data = json.load(f)
-    return data if isinstance(data, dict) else {}
+def add_bytes_member(tar: tarfile.TarFile, name: str, content: bytes) -> None:
+    """Add an in-memory regular file member to *tar*."""
+    info = tarfile.TarInfo(name=name)
+    info.size = len(content)
+    tar.addfile(info, io.BytesIO(content))
 
 
-def sha256sum(path: Union[Path, str]) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(CHUNK_SIZE), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def require_root() -> None:
-    if os.name == "nt":
-        return
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        raise VeroPkgError("Root privileges required. Re-run with sudo.")
-
-
-def make_ssl_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    return ctx
-
-
-def _download_to_file(
-    url: str,
-    dest: Path,
-    max_bytes: int = MAX_DOWNLOAD_BYTES,
-    timeout: int = 60,
-) -> None:
-    ctx = make_ssl_context()
-    req = urllib.request.Request(url, headers={"User-Agent": f"veropkg/{__version__}"})
-    try:
-        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
-            content_len = (
-                resp.headers.get("Content-Length")
-                if hasattr(resp, "headers") and resp.headers
-                else None
-            )
-            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
-                raise SecurityError(
-                    f"Download size ({int(content_len):,} bytes) exceeds limit ({max_bytes:,} bytes)."
-                )
-            total = 0
-            try:
-                with open(dest, "wb") as fout:
-                    while True:
-                        chunk = resp.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > max_bytes:
-                            raise SecurityError(
-                                f"Download exceeded maximum allowed size ({max_bytes:,} bytes)."
-                            )
-                        fout.write(chunk)
-            except Exception:
-                dest.unlink(missing_ok=True)
-                raise
-    except urllib.error.URLError as exc:
-        raise NetworkError(f"Download failed for {url}: {exc.reason}") from exc
-
-
-def is_safe_path(base: str, target: str) -> bool:
-    base_real = os.path.realpath(os.path.abspath(base))
-    target_real = os.path.realpath(os.path.abspath(target))
-    return target_real == base_real or target_real.startswith(base_real + os.sep)
-
-
-def _validate_tar_member(member: tarfile.TarInfo, dest: str, total_declared: int) -> int:
-    if member.name.startswith("/") or member.name.startswith("\\"):
-        raise SecurityError(f"Absolute archive path forbidden: {member.name!r}")
-    target = os.path.join(dest, member.name)
-    if not is_safe_path(dest, target):
-        raise SecurityError(f"Path traversal in archive: {member.name!r}")
-    if member.issym() or member.islnk():
-        raise SecurityError(f"Symlinks/hardlinks forbidden: {member.name!r}")
-    if member.isdev() or member.isfifo() or not (member.isreg() or member.isdir()):
-        raise SecurityError(f"Special file type forbidden: {member.name!r}")
-    if (
-        member.size < 0
-        or member.size > MAX_DOWNLOAD_BYTES
-        or total_declared + member.size > MAX_DOWNLOAD_BYTES
-    ):
-        raise SecurityError(f"File too large ({member.size:,} bytes): {member.name!r}")
-    return total_declared + member.size
-
-
-def safe_extract(tar: tarfile.TarFile, dest: str) -> list[str]:
-    """Extract *tar* into *dest* with full security checks and return extracted member names."""
-    extracted: list[str] = []
-    total_declared = 0
-    total_written = 0
-
-    for member in tar.getmembers():
-        total_declared = _validate_tar_member(member, dest, total_declared)
-        target = os.path.join(dest, member.name)
-        safe_mode = (member.mode & 0o777) or 0o644
-
-        if member.isdir():
-            Path(target).mkdir(parents=True, exist_ok=True)
-            continue
-
-        src = tar.extractfile(member)
-        if src is None:
-            continue
-
-        Path(target).parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "wb") as dst:
-            while True:
-                chunk = src.read(CHUNK_SIZE)
-                if not chunk:
-                    break
-                total_written += len(chunk)
-                if total_written > MAX_DOWNLOAD_BYTES:
-                    raise SecurityError("Extracted content exceeded maximum allowed size.")
-                dst.write(chunk)
-        os.chmod(target, safe_mode)
-        extracted.append(member.name)
-
-    return extracted
-
-
-def prune_transactions(keep_last: int = 10) -> int:
-    """Remove older transaction backup directories, keeping the most recent *keep_last*."""
-    if keep_last < 0:
-        raise ValidationError("keep_last must be non-negative.")
-    if not TRANSACTION_DIR.exists():
-        return 0
-
-    tx_dirs = sorted(
-        (p for p in TRANSACTION_DIR.iterdir() if p.is_dir()),
-        key=lambda p: p.name,
-    )
-    if len(tx_dirs) <= keep_last:
-        return 0
-
-    to_remove = tx_dirs[: len(tx_dirs) - keep_last] if keep_last > 0 else tx_dirs
-    removed = 0
-    for tx_dir in to_remove:
-        shutil.rmtree(tx_dir, ignore_errors=True)
-        if not tx_dir.exists():
-            removed += 1
-    return removed
+def make_mock_response(
+    *,
+    status: int = 200,
+    body: bytes = b"",
+    headers: Optional[dict[str, str]] = None,
+) -> MagicMock:
+    """Build a mock `urllib.request.urlopen` context-manager response."""
+    resp = MagicMock()
+    resp.__enter__ = lambda s: s
+    resp.__exit__ = MagicMock(return_value=False)
+    resp.status = status
+    resp.headers = headers or {}
+    resp.read = MagicMock(return_value=body)
+    return resp
 
 
 # ---------------------------------------------------------------------------
-# Locking, Repository, Resolver & Transaction
+# Input validation & path safety
 # ---------------------------------------------------------------------------
 
 
-class PackageLock:
-    def __enter__(self) -> PackageLock:
-        LOCKFILE.parent.mkdir(parents=True, exist_ok=True)
-        self._fd = open(LOCKFILE, "a+", encoding="utf-8")
-        if HAS_FCNTL:
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                self._fd.close()
-                raise LockError(
-                    f"Another veropkg process is running (lock: {LOCKFILE}). "
-                    "Wait for it to finish or remove the lock file if stale."
-                ) from exc
-        self._fd.seek(0)
-        self._fd.truncate()
-        self._fd.write(f"{os.getpid()}\n")
-        self._fd.flush()
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        try:
-            if HAS_FCNTL:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-        finally:
-            self._fd.close()
-
-
-class Repository:
-    def __init__(self) -> None:
-        self.repo: dict[str, Any] = load_json(REPO_DB)
-
-    def sync(self) -> None:
-        print(f"Syncing repository from {REPO_URL} ...")
-        try:
-            ctx = make_ssl_context()
-            req = urllib.request.Request(REPO_URL, headers={"User-Agent": f"veropkg/{__version__}"})
-            with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
-                if resp.status != 200:
-                    raise VeroPkgError(f"HTTP {resp.status} from repository server")
-                raw = resp.read(MAX_REPO_BYTES + 1)
-                if len(raw) > MAX_REPO_BYTES:
-                    raise SecurityError(f"Repository index exceeds {MAX_REPO_BYTES:,} byte limit.")
-
-            data = json.loads(raw.decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValidationError("Repository index root must be a JSON object.")
-            atomic_save_json(REPO_DB, data)
-            self.repo = data
-            print(f"Repository updated ({len(data)} packages)")
-            log.debug("Repo synced: %d packages", len(data))
-
-        except urllib.error.URLError as e:
-            raise NetworkError(f"Failed to connect to repository: {e.reason}") from e
-        except VeroPkgError:
-            raise
-        except Exception as exc:
-            log.warning("Sync failed: %s", exc)
-            print(f"  Sync failed: {exc}")
-            print("  Using cached repository.")
-
-
-class DependencyResolver:
-    def __init__(self, repo: dict[str, Any]) -> None:
-        self.repo = repo
-
-    def resolve(self, target: str) -> list[str]:
-        if target not in self.repo:
-            raise PackageNotFoundError(f"Package not found: {target!r}")
-
-        result: list[str] = []
-        visited: set[str] = set()
-        stack: list[str] = []
-
-        def dfs(pkg: str) -> None:
-            if pkg in stack:
-                cycle = " -> ".join(stack) + f" -> {pkg}"
-                raise DependencyError(f"Circular dependency detected: {cycle}")
-            if pkg in visited:
-                return
-
-            stack.append(pkg)
-            for dep_spec in self.repo[pkg].get("deps", []):
-                dep_name, spec = parse_dep_spec(dep_spec)
-                if dep_name not in self.repo:
-                    raise DependencyError(f"Missing dependency {dep_name!r} required by {pkg!r}")
-                if spec is not None:
-                    dep_ver = version.parse(self.repo[dep_name]["version"])
-                    if not spec.contains(dep_ver, prereleases=True):
-                        raise DependencyError(
-                            f"Dependency {dep_spec!r} required by {pkg!r} "
-                            f"not satisfied (repo has {dep_ver})."
-                        )
-                dfs(dep_name)
-            stack.pop()
-            visited.add(pkg)
-            result.append(pkg)
-
-        dfs(target)
-        return result
-
-    def reverse_deps(self, target: str, installed: dict[str, Any]) -> list[str]:
-        dependents: list[str] = []
-        for pkg, meta in self.repo.items():
-            if pkg not in installed:
-                continue
-            dep_names = {parse_dep_spec(d)[0] for d in meta.get("deps", [])}
-            if target in dep_names:
-                dependents.append(pkg)
-        return dependents
-
-
-class Transaction:
-    def __init__(self) -> None:
-        self.id = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
-        self.path = TRANSACTION_DIR / self.id
-        self.path.mkdir(parents=True, exist_ok=True)
-        self._rollback_log: list[dict[str, str]] = []
-        self._created_files: list[str] = []
-        self._committed = False
-
-    def __enter__(self) -> Transaction:
-        return self
-
-    def __exit__(self, exc_type: Any, *_: Any) -> None:
-        if exc_type is not None or not self._committed:
-            self._rollback()
-
-    def backup(self, target: Path) -> None:
-        p = Path(target)
-        if not p.exists():
-            return
-        abs_p = p.resolve()
-        rel = abs_p.relative_to(abs_p.anchor)
-        bak = self.path / rel
-        bak.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(abs_p, bak)
-        self._rollback_log.append({"original": str(abs_p), "backup": str(bak)})
-
-    def register_created(self, path: Path) -> None:
-        self._created_files.append(str(Path(path).resolve()))
-
-    def commit(self, keep_last: int = 10) -> None:
-        self._committed = True
-        if keep_last > 0:
-            prune_transactions(keep_last=keep_last)
-
-    def _rollback(self) -> None:
-        log.warning("Rolling back transaction %s", self.id)
-        print("  Rolling back changes ...")
-
-        for path_str in reversed(self._created_files):
-            p = Path(path_str)
-            if p.exists():
-                try:
-                    p.unlink()
-                except Exception as exc:
-                    log.error("Rollback: could not remove %s: %s", p, exc)
-
-        for item in reversed(self._rollback_log):
-            orig, bak = Path(item["original"]), Path(item["backup"])
-            if bak.exists():
-                try:
-                    orig.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(bak, orig)
-                except Exception as exc:
-                    log.error("Rollback: could not restore %s: %s", orig, exc)
-
-        print("  Rollback complete.")
-
-
-# ---------------------------------------------------------------------------
-# PackageBuilder & Installer
-# ---------------------------------------------------------------------------
-
-
-class PackageBuilder:
-    @staticmethod
-    def build(
-        source_dir: Union[Path, str], output: Optional[Union[Path, str]] = None
-    ) -> tuple[Path, str]:
-        src_path = Path(source_dir)
-        manifest_path = src_path / "vero.json"
-        if not manifest_path.is_file():
-            raise VeroPkgError(f"Missing manifest: {manifest_path}")
-
-        manifest = load_json(manifest_path)
-        pkg_name = validate_package_name(str(manifest.get("name", "")))
-        raw_ver = str(manifest.get("version", "")).strip()
-        if not raw_ver:
-            raise ValidationError("Manifest 'version' cannot be empty.")
-        version.parse(raw_ver)
-
-        deps = manifest.get("deps", [])
-        if not isinstance(deps, list):
-            raise ValidationError("Manifest 'deps' must be a list.")
-        for dep in deps:
-            parse_dep_spec(str(dep))
-
-        rootfs = src_path / "rootfs"
-        if not rootfs.is_dir():
-            raise VeroPkgError(f"Missing rootfs directory: {rootfs}")
-
-        files = [p for p in sorted(rootfs.rglob("*")) if not p.is_dir()]
-        if not files:
-            raise VeroPkgError(f"No files found inside {rootfs}")
-
-        out_path = Path(output) if output else Path(f"{pkg_name}-{raw_ver}.vpkg")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-        meta_bytes = json.dumps(
-            {
-                "name": pkg_name,
-                "version": raw_ver,
-                "deps": deps,
-                "description": manifest.get("description", ""),
-            },
-            indent=2,
-        ).encode("utf-8")
-
-        with tarfile.open(out_path, "w:gz") as tar:
-            meta_info = tarfile.TarInfo(name=META_FILENAME)
-            meta_info.size = len(meta_bytes)
-            meta_info.mode = 0o644
-            tar.addfile(meta_info, io.BytesIO(meta_bytes))
-
-            for item in files:
-                if item.is_symlink():
-                    raise SecurityError(f"Symlinks forbidden in package build: {item}")
-                rel = item.relative_to(rootfs).as_posix()
-                tar.add(item, arcname=rel, recursive=False)
-
-        digest = sha256sum(out_path)
-        return out_path, digest
-
-
-class Installer:
-    def __init__(self, repo: dict[str, Any]) -> None:
-        self.repo = repo
-        self.installed = load_json(INSTALLED_DB)
-        self.files_db = load_json(FILES_DB)
-
-    def _save_dbs_transactional(self, tx: Transaction) -> None:
-        tx.backup(INSTALLED_DB)
-        tx.backup(FILES_DB)
-        atomic_save_json(INSTALLED_DB, self.installed)
-        atomic_save_json(FILES_DB, self.files_db)
-
-    def install(self, target: str) -> None:
-        candidate = Path(target)
-        if target.endswith(".vpkg") and candidate.is_file():
-            self.install_local(candidate)
-            return
-
-        pkg = validate_package_name(target)
-        plan = DependencyResolver(self.repo).resolve(pkg)
-
-        to_install = [p for p in plan if p not in self.installed]
-        if not to_install:
-            print(f"{pkg} is already installed.")
-            return
-
-        print(f"\nInstallation plan ({len(to_install)} package(s)):")
-        for i, p in enumerate(to_install, 1):
-            label = "" if p == pkg else "  [dependency]"
-            print(f"  [{i}/{len(to_install)}] {p} ({self.repo[p]['version']}){label}")
-        print()
-
-        with Transaction() as tx:
-            for p in to_install:
-                self._install_one(p, tx, auto=(p != pkg))
-            self._save_dbs_transactional(tx)
-            tx.commit()
-
-        print(f"\n✓ {pkg} installed successfully.")
-
-    def install_local(self, vpkg_path: Union[Path, str]) -> None:
-        archive = Path(vpkg_path)
-        if not archive.is_file():
-            raise PackageNotFoundError(f"Package archive not found: {archive}")
-
-        with tarfile.open(archive) as tar:
-            try:
-                meta_member = tar.getmember(META_FILENAME)
-            except KeyError as exc:
-                raise ValidationError(
-                    f"Local archive {archive.name!r} is missing {META_FILENAME}."
-                ) from exc
-            if not meta_member.isreg():
-                raise SecurityError(f"Invalid {META_FILENAME} entry in archive.")
-            if meta_member.size > MAX_REPO_BYTES:
-                raise SecurityError("Package metadata exceeds allowed size.")
-            fobj = tar.extractfile(meta_member)
-            if fobj is None:
-                raise ValidationError(f"Could not read {META_FILENAME} from {archive.name!r}.")
-            meta = json.loads(fobj.read().decode("utf-8"))
-
-        pkg = validate_package_name(str(meta.get("name", "")))
-        pkg_ver = str(meta.get("version", "")).strip()
-        if not pkg_ver:
-            raise ValidationError("Package metadata 'version' cannot be empty.")
-        version.parse(pkg_ver)
-
-        deps_to_install = self._resolve_local_deps(meta.get("deps", []))
-
-        with Transaction() as tx:
-            for dep in deps_to_install:
-                self._install_one(dep, tx, auto=True)
-            self._extract_and_stage_package(pkg, pkg_ver, archive, tx, auto=False, is_demo=False)
-            self._save_dbs_transactional(tx)
-            tx.commit()
-
-        print(f"\n✓ {pkg} ({pkg_ver}) installed from {archive.name}.")
-
-    def _resolve_local_deps(self, deps: list[str]) -> list[str]:
-        plan: list[str] = []
-        resolver = DependencyResolver(self.repo)
-        for dep_spec in deps:
-            dep_name, spec = parse_dep_spec(str(dep_spec))
-            if dep_name in self.installed:
-                if spec is not None:
-                    inst_ver = version.parse(self.installed[dep_name]["version"])
-                    if not spec.contains(inst_ver, prereleases=True):
-                        raise DependencyError(
-                            f"Installed dependency {dep_name} ({inst_ver}) does not satisfy {dep_spec!r}."
-                        )
-                continue
-            for p in resolver.resolve(dep_name):
-                if p not in self.installed and p not in plan:
-                    plan.append(p)
-        return plan
-
-    def _prepare_package_archive(self, pkg: str, meta: dict[str, Any]) -> tuple[Path, bool]:
-        package_path = CACHE_DIR / f"{pkg}-{meta['version']}.vpkg"
-        url = meta["url"]
-        expected = meta.get("sha256")
-
-        print(f"  Downloading {pkg} {meta['version']} ...")
-        log.debug("  url = %s", url)
-
-        if url == "demo":
-            with tarfile.open(package_path, "w:gz") as tar:
-                content = f"#!/bin/sh\necho '{pkg} running'\n".encode("utf-8")
-                info = tarfile.TarInfo(name=f"usr/bin/{pkg}")
-                info.size = len(content)
-                info.mode = 0o755
-                tar.addfile(info, io.BytesIO(content))
-            return package_path, True
-
-        if not expected or expected == "demo":
-            raise ChecksumError(
-                f"Missing required SHA256 checksum for non-demo package {pkg!r}."
-            )
-
-        if package_path.exists() and sha256sum(package_path) == expected:
-            log.debug("  Using verified cached archive: %s", package_path)
-            return package_path, False
-
-        _download_to_file(url, package_path, max_bytes=MAX_DOWNLOAD_BYTES)
-
-        print(f"  Verifying {pkg} ...")
-        actual = sha256sum(package_path)
-        if actual != expected:
-            package_path.unlink(missing_ok=True)
-            raise ChecksumError(
-                f"SHA256 mismatch for {pkg}:\n"
-                f"  expected {expected}\n"
-                f"  got      {actual}"
-            )
-        log.debug("  SHA256 OK")
-        return package_path, False
-
-    def _install_one(self, pkg: str, tx: Transaction, auto: bool = False) -> None:
-        meta = self.repo[pkg]
-        package_path, is_demo = self._prepare_package_archive(pkg, meta)
-        self._extract_and_stage_package(
-            pkg, meta["version"], package_path, tx, auto=auto, is_demo=is_demo
-        )
-
-    def _extract_and_stage_package(
-        self,
-        pkg: str,
-        pkg_version: str,
-        package_path: Path,
-        tx: Transaction,
-        auto: bool = False,
-        is_demo: bool = False,
-    ) -> None:
-        staging: Optional[str] = None
-        print(f"  Extracting {pkg} ...")
-        try:
-            staging = tempfile.mkdtemp(prefix="veropkg-")
-            with tarfile.open(package_path) as tar:
-                extracted = safe_extract(tar, staging)
-
-            manifest: list[str] = []
-            file_hashes: dict[str, str] = {}
-            root_real = SYSTEM_ROOT.resolve()
-
-            for relpath in extracted:
-                if relpath == META_FILENAME:
-                    continue
-                src = Path(staging) / relpath
-                if src.is_dir():
-                    continue
-
-                dest = (SYSTEM_ROOT / relpath).resolve()
-                if not is_safe_path(str(root_real), str(dest)):
-                    raise SecurityError(f"Destination escapes SYSTEM_ROOT: {dest}")
-
-                owner = self.files_db.get(str(dest))
-                if owner and owner != pkg:
-                    raise FileConflictError(f"File conflict: {dest} is owned by {owner!r}")
-
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                existed = dest.exists()
-                if existed:
-                    tx.backup(dest)
-
-                shutil.copy2(src, dest)
-                if not existed:
-                    tx.register_created(dest)
-                manifest.append(str(dest))
-                file_hashes[str(dest)] = sha256sum(dest)
-                self.files_db[str(dest)] = pkg
-
-            self.installed[pkg] = {
-                "version": pkg_version,
-                "installed_at": utc_now_iso(),
-                "auto_installed": auto,
-                "is_demo": is_demo,
-                "files": manifest,
-                "hashes": file_hashes,
-            }
-            print(f"  ✓ {pkg}")
-        finally:
-            if staging and Path(staging).exists():
-                shutil.rmtree(staging, ignore_errors=True)
-
-
-# ---------------------------------------------------------------------------
-# Remover & Upgrader
-# ---------------------------------------------------------------------------
-
-
-class Remover:
-    def __init__(self, repo: dict[str, Any]) -> None:
-        self.repo = repo
-        self.installed = load_json(INSTALLED_DB)
-        self.files_db = load_json(FILES_DB)
-
-    def remove(self, pkg: str, force: bool = False) -> None:
-        pkg = validate_package_name(pkg)
-        if pkg not in self.installed:
-            print(f"{pkg} is not installed.")
-            return
-
-        dependents = DependencyResolver(self.repo).reverse_deps(pkg, self.installed)
-        if dependents and not force:
-            print(f"Cannot remove {pkg!r} — required by:")
-            for d in dependents:
-                print(f"  {d}")
-            print("\nPass --force to override (may break other packages).")
-            return
-
-        print(f"Removing {pkg} ...")
-        with Transaction() as tx:
-            for f in self.installed[pkg].get("files", []):
-                p = Path(f)
-                if p.exists():
-                    tx.backup(p)
-                    try:
-                        p.unlink()
-                    except Exception as exc:
-                        log.warning("Could not remove %s: %s", p, exc)
-                self.files_db.pop(f, None)
-
-            del self.installed[pkg]
-            tx.backup(INSTALLED_DB)
-            tx.backup(FILES_DB)
-            atomic_save_json(INSTALLED_DB, self.installed)
-            atomic_save_json(FILES_DB, self.files_db)
-            tx.commit()
-
-        print(f"✓ Removed {pkg}.")
-
-    def autoremove(self) -> None:
-        removed: list[str] = []
-        changed = True
-
-        while changed:
-            changed = False
-            for pkg, meta in list(self.installed.items()):
-                if not meta.get("auto_installed"):
-                    continue
-                if not DependencyResolver(self.repo).reverse_deps(pkg, self.installed):
-                    print(f"  Removing unused dependency: {pkg}")
-                    self.remove(pkg)
-                    removed.append(pkg)
-                    changed = True
-                    break
-
-        if removed:
-            print(f"\n✓ Removed {len(removed)} unused package(s): {', '.join(removed)}")
-        else:
-            print("No unused packages to remove.")
-
-
-class Upgrader:
-    def __init__(self, repo: dict[str, Any]) -> None:
-        self.repo = repo
-        self.installed = load_json(INSTALLED_DB)
-        self.files_db = load_json(FILES_DB)
-
-    def upgrade_all(self) -> None:
-        upgradable: list[str] = []
-        for pkg, meta in self.installed.items():
-            if pkg in self.repo:
-                installed_ver = version.parse(meta["version"])
-                repo_ver = version.parse(self.repo[pkg]["version"])
-                if repo_ver > installed_ver:
-                    upgradable.append(pkg)
-
-        if not upgradable:
-            print("All packages are up-to-date.")
-            return
-
-        print(f"Found {len(upgradable)} package(s) to upgrade: {', '.join(upgradable)}")
-        for pkg in upgradable:
-            self.upgrade_package(pkg)
-
-    def upgrade_package(self, pkg: str) -> None:
-        pkg = validate_package_name(pkg)
-        self.installed = load_json(INSTALLED_DB)
-        self.files_db = load_json(FILES_DB)
-
-        if pkg not in self.installed:
-            raise PackageNotFoundError(f"Package {pkg!r} is not installed.")
-        if pkg not in self.repo:
-            raise PackageNotFoundError(f"Package {pkg!r} is not in repository.")
-
-        current_ver = version.parse(self.installed[pkg]["version"])
-        target_ver = version.parse(self.repo[pkg]["version"])
-        if target_ver <= current_ver:
-            print(f"{pkg} ({current_ver}) is already up-to-date (repo: {target_ver}).")
-            return
-
-        plan = DependencyResolver(self.repo).resolve(pkg)
-        to_process = [
-            p
-            for p in plan
-            if p not in self.installed
-            or version.parse(self.installed[p]["version"]) < version.parse(self.repo[p]["version"])
-        ]
-
-        old_files_map: dict[str, set[str]] = {
-            p: set(self.installed[p].get("files", []))
-            for p in to_process
-            if p in self.installed
-        }
-        auto_flags: dict[str, bool] = {
-            p: (
-                bool(self.installed[p].get("auto_installed", False))
-                if p in self.installed
-                else (p != pkg)
-            )
-            for p in to_process
-        }
-
-        installer = Installer(self.repo)
-        installer.installed = dict(self.installed)
-        installer.files_db = dict(self.files_db)
-
-        for p in to_process:
-            for f in old_files_map.get(p, set()):
-                if installer.files_db.get(f) == p:
-                    del installer.files_db[f]
-
-        print(f"\nUpgrading {pkg}: {current_ver} -> {target_ver}")
-        with Transaction() as tx:
-            for p in to_process:
-                package_path, is_demo = installer._prepare_package_archive(p, self.repo[p])
-                installer._extract_and_stage_package(
-                    p,
-                    self.repo[p]["version"],
-                    package_path,
-                    tx,
-                    auto=auto_flags[p],
-                    is_demo=is_demo,
-                )
-            self._cleanup_orphans(to_process, old_files_map, installer, tx)
-            tx.backup(INSTALLED_DB)
-            tx.backup(FILES_DB)
-            atomic_save_json(INSTALLED_DB, installer.installed)
-            atomic_save_json(FILES_DB, installer.files_db)
-            tx.commit()
-
-        self.installed = load_json(INSTALLED_DB)
-        self.files_db = load_json(FILES_DB)
-        print(f"✓ Upgraded {pkg} to {self.repo[pkg]['version']}.")
-
-    def _cleanup_orphans(
-        self,
-        to_install: list[str],
-        old_files_map: dict[str, set[str]],
-        installer: Installer,
-        tx: Transaction,
-    ) -> None:
-        for p in to_install:
-            if p not in old_files_map:
-                continue
-            new_files = set(installer.installed.get(p, {}).get("files", []))
-            for f in old_files_map[p] - new_files:
-                if installer.files_db.get(f) == p:
-                    del installer.files_db[f]
-                p_path = Path(f)
-                if p_path.exists():
-                    tx.backup(p_path)
-                    try:
-                        p_path.unlink()
-                    except Exception as exc:
-                        log.warning("Could not remove orphaned file %s: %s", p_path, exc)
-
-
-# ---------------------------------------------------------------------------
-# Maintenance: clean & verify
-# ---------------------------------------------------------------------------
-
-
-def cmd_clean(include_transactions: bool = False, keep_installed: bool = False) -> tuple[int, int]:
-    installed = load_json(INSTALLED_DB)
-    keep_names = (
-        {f"{pkg}-{meta['version']}.vpkg" for pkg, meta in installed.items()}
-        if keep_installed
-        else set()
-    )
-
-    removed_count = 0
-    freed_bytes = 0
-    if CACHE_DIR.exists():
-        for item in CACHE_DIR.iterdir():
-            if not item.is_file():
-                continue
-            if keep_installed and item.name in keep_names:
-                continue
-            size = item.stat().st_size
-            item.unlink()
-            removed_count += 1
-            freed_bytes += size
-
-    if include_transactions:
-        removed_count += prune_transactions(keep_last=0)
-
-    print(f"Cleaned {removed_count} item(s) ({freed_bytes:,} bytes freed).")
-    return removed_count, freed_bytes
-
-
-def verify_installed(target_pkg: Optional[str] = None) -> list[str]:
-    """Return a list of missing or tampered file descriptions for installed packages."""
-    installed = load_json(INSTALLED_DB)
-    if target_pkg:
-        pkg = validate_package_name(target_pkg)
-        if pkg not in installed:
-            raise PackageNotFoundError(f"Package {pkg!r} is not installed.")
-        pkgs_to_check = [pkg]
-    else:
-        pkgs_to_check = sorted(installed.keys())
-
-    issues: list[str] = []
-    for pkg in pkgs_to_check:
-        meta = installed[pkg]
-        if meta.get("is_demo"):
-            continue
-        recorded_hashes: dict[str, str] = meta.get("hashes", {})
-        for f_str in meta.get("files", []):
-            p = Path(f_str)
-            if not p.exists():
-                issues.append(f"MISSING: {pkg}: {f_str}")
-                continue
-            expected_hash = recorded_hashes.get(f_str)
-            if expected_hash and sha256sum(p) != expected_hash:
-                issues.append(f"TAMPERED: {pkg}: {f_str}")
-
-    return issues
-
-
-# ---------------------------------------------------------------------------
-# SandboxEngine (bubblewrap / bwrap)
-# ---------------------------------------------------------------------------
-
-
-class SandboxEngine:
-    """Build and launch a bubblewrap (`bwrap`) sandbox command for *pkg*."""
-
-    def __init__(self, pkg: str, sandbox_home: Path = SANDBOX_HOME) -> None:
-        self.pkg = validate_package_name(pkg)
-        self.sandbox_home = Path(sandbox_home)
-
-    def build_cmd(self, args: Optional[list[str]] = None) -> list[str]:
-        pkg_home = self.sandbox_home / self.pkg
-        sys_root_real = str(SYSTEM_ROOT.resolve())
-
-        cmd: list[str] = [
-            "bwrap",
-            "--unshare-net",
-            "--die-with-parent",
-            "--new-session",
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--tmpfs", "/tmp",
-            "--ro-bind", sys_root_real, "/vero",
-            "--bind", str(pkg_home), str(Path.home()),
-            "--setenv", "HOME", str(Path.home()),
-            "--setenv", "PATH", "/vero/usr/bin:/vero/bin:/usr/local/bin:/usr/bin:/bin",
-            "--chdir", str(Path.home()),
-        ]
-
-        for host_lib in ("/lib64", "/lib", "/usr/lib", "/usr/lib64"):
-            if Path(host_lib).exists():
-                cmd.extend(["--ro-bind", host_lib, host_lib])
-
-        cmd.append(f"/vero/usr/bin/{self.pkg}")
-        if args:
-            cmd.extend(args)
-        return cmd
-
-    def launch(self, args: Optional[list[str]] = None) -> None:
-        installed = load_json(INSTALLED_DB)
-        if self.pkg not in installed:
-            raise PackageNotFoundError(f"Package {self.pkg!r} is not installed.")
-        (self.sandbox_home / self.pkg).mkdir(parents=True, exist_ok=True)
-        cmd = self.build_cmd(args)
-        try:
-            os.execvp(cmd[0], cmd)
-        except FileNotFoundError as exc:
-            raise VeroPkgError("bubblewrap (`bwrap`) not found in PATH.") from exc
-
-
-# ---------------------------------------------------------------------------
-# Query Helpers & CLI
-# ---------------------------------------------------------------------------
-
-
-def cmd_list() -> None:
-    installed = load_json(INSTALLED_DB)
-    if not installed:
-        print("No packages installed.")
-        return
-    for pkg in sorted(installed.keys()):
-        meta = installed[pkg]
-        tag = " [auto]" if meta.get("auto_installed") else ""
-        print(f"  {pkg}  {meta.get('version', '?')}{tag}")
-
-
-def cmd_info(pkg: str) -> None:
-    pkg = validate_package_name(pkg)
-    repo = load_json(REPO_DB)
-    installed = load_json(INSTALLED_DB)
-    if pkg not in repo and pkg not in installed:
-        raise PackageNotFoundError(f"Package not found: {pkg!r}")
-
-    rmeta = repo.get(pkg, {})
-    imeta = installed.get(pkg, {})
-    print(f"Package     : {pkg}")
-    print(f"Repo Version: {rmeta.get('version', 'N/A')}")
-    print(f"Installed   : {imeta.get('version', 'not installed')}")
-    print(f"Deps        : {', '.join(rmeta.get('deps', [])) or 'none'}")
-    if rmeta.get("description"):
-        print(f"Description : {rmeta['description']}")
-
-
-def cmd_search(query: str) -> None:
-    repo = load_json(REPO_DB)
-    q = query.lower()
-    matches = [
-        (name, meta)
-        for name, meta in sorted(repo.items())
-        if q in name.lower() or q in str(meta.get("description", "")).lower()
+class TestValidatePackageName(unittest.TestCase):
+
+    VALID = ["firefox", "lib32-glibc", "python3.11", "pkg+ext", "a", "X1"]
+    INVALID = [
+        "",
+        "../../etc/passwd",
+        "/absolute",
+        "-starts-with-dash",
+        "pkg;rm -rf /",
+        "pkg$(whoami)",
+        "`id`",
+        "a" * 129,
+        "has space",
+        "has\nnewline",
     ]
-    if not matches:
-        print(f"No packages matching {query!r}.")
-        return
-    for name, meta in matches:
-        desc = f" - {meta['description']}" if meta.get("description") else ""
-        print(f"  {name} ({meta.get('version', '?')}){desc}")
+
+    def test_valid_names_accepted(self) -> None:
+        for name in self.VALID:
+            with self.subTest(name=name):
+                result = vp.validate_package_name(name)
+                self.assertIsInstance(result, str)
+                self.assertEqual(result, name)
+
+    def test_invalid_names_rejected(self) -> None:
+        for name in self.INVALID:
+            with self.subTest(name=repr(name[:30])):
+                with self.assertRaises(vp.ValidationError):
+                    vp.validate_package_name(name)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="veropkg", description="Veronic Linux Package Manager")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+class TestIsSafePath(unittest.TestCase):
 
-    sub = parser.add_subparsers(dest="command", required=False)
+    def test_allowed_paths(self) -> None:
+        for target in ("/tmp/example", "/tmp/a/b/c", "/tmp"):
+            with self.subTest(target=target):
+                self.assertTrue(vp.is_safe_path("/tmp", target))
 
-    sub.add_parser("sync", help="Sync repository metadata")
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_posix_traversal_blocked(self) -> None:
+        for target in ("/etc/passwd", "/tmp/../etc/passwd"):
+            with self.subTest(target=target):
+                self.assertFalse(vp.is_safe_path("/tmp", target))
 
-    p_install = sub.add_parser("install", help="Install a package by name or local .vpkg")
-    p_install.add_argument("package", help="Package name or path to .vpkg")
-
-    p_build = sub.add_parser("build", help="Build a .vpkg archive from a source directory")
-    p_build.add_argument("source_dir", help="Directory containing vero.json and rootfs/")
-    p_build.add_argument("-o", "--output", help="Output .vpkg path")
-
-    p_remove = sub.add_parser("remove", help="Remove an installed package")
-    p_remove.add_argument("package", help="Package name")
-    p_remove.add_argument("--force", action="store_true", help="Ignore reverse dependencies")
-
-    sub.add_parser("autoremove", help="Remove unused auto-installed dependencies")
-
-    p_upgrade = sub.add_parser("upgrade", help="Upgrade installed packages")
-    p_upgrade.add_argument("package", nargs="?", help="Optional single package to upgrade")
-
-    p_clean = sub.add_parser("clean", help="Remove cached .vpkg archives")
-    p_clean.add_argument("--transactions", action="store_true", help="Also prune transactions")
-    p_clean.add_argument("--keep-installed", action="store_true", help="Keep installed archives")
-
-    p_verify = sub.add_parser("verify", help="Verify installed file existence and SHA256 hashes")
-    p_verify.add_argument("package", nargs="?", help="Optional single package to verify")
-
-    sub.add_parser("list", help="List installed packages")
-
-    p_info = sub.add_parser("info", help="Show details for a package")
-    p_info.add_argument("package", help="Package name")
-
-    p_search = sub.add_parser("search", help="Search packages in repository")
-    p_search.add_argument("query", help="Search substring")
-
-    p_run = sub.add_parser("run", help="Run an installed package inside bwrap sandbox")
-    p_run.add_argument("package", help="Installed package name")
-    p_run.add_argument("args", nargs=argparse.REMAINDER, help="Arguments passed to package binary")
-
-    return parser
+    def test_prefix_collision_blocked(self) -> None:
+        self.assertFalse(vp.is_safe_path("/tmp", "/tmp2/file"))
+        self.assertFalse(vp.is_safe_path("/a", "/ab/file"))
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+# ---------------------------------------------------------------------------
+# Hashing & JSON persistence
+# ---------------------------------------------------------------------------
 
-    if not args.command:
-        parser.print_help()
-        return 0
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.WARNING,
-        format="[%(levelname)s] %(name)s: %(message)s",
-    )
+class TestSha256sum(unittest.TestCase):
 
-    try:
-        ensure_dirs()
-        repo_obj = Repository()
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp_dir = Path(self._tmpdir.name)
 
-        if args.command == "sync":
-            require_root()
-            with PackageLock():
-                repo_obj.sync()
-            return 0
+    def _write_sample(self, name: str, content: bytes) -> Path:
+        path = self.tmp_dir / name
+        path.write_bytes(content)
+        return path
 
-        if args.command == "build":
-            out_path, digest = PackageBuilder.build(args.source_dir, args.output)
-            print(f"✓ Built {out_path} (sha256: {digest})")
-            return 0
+    def test_known_and_empty_hashes(self) -> None:
+        for idx, payload in enumerate((b"hello world", b"")):
+            with self.subTest(payload=payload):
+                path = self._write_sample(f"sample_{idx}.bin", payload)
+                expected = hashlib.sha256(payload).hexdigest()
+                self.assertEqual(vp.sha256sum(path), expected)
 
-        if args.command == "install":
-            require_root()
-            with PackageLock():
-                Installer(repo_obj.repo).install(args.package)
-            return 0
+    def test_digest_format_is_64_hex_chars(self) -> None:
+        path = self._write_sample("data.bin", b"data")
+        self.assertRegex(vp.sha256sum(path), r"^[0-9a-f]{64}$")
 
-        if args.command == "remove":
-            require_root()
-            with PackageLock():
-                Remover(repo_obj.repo).remove(args.package, force=args.force)
-            return 0
 
-        if args.command == "autoremove":
-            require_root()
-            with PackageLock():
-                Remover(repo_obj.repo).autoremove()
-            return 0
+class TestJsonIO(unittest.TestCase):
 
-        if args.command == "upgrade":
-            require_root()
-            with PackageLock():
-                upgrader = Upgrader(repo_obj.repo)
-                if args.package:
-                    upgrader.upgrade_package(args.package)
-                else:
-                    upgrader.upgrade_all()
-            return 0
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp_dir = Path(self._tmpdir.name)
 
-        if args.command == "clean":
-            require_root()
-            with PackageLock():
-                cmd_clean(
-                    include_transactions=args.transactions,
-                    keep_installed=args.keep_installed,
-                )
-            return 0
+    def test_roundtrip_and_overwrite(self) -> None:
+        path = self.tmp_dir / "data.json"
+        vp.atomic_save_json(path, {"k": "v", "n": 1})
+        self.assertEqual(vp.load_json(path), {"k": "v", "n": 1})
 
-        if args.command == "verify":
-            issues = verify_installed(args.package)
-            for issue in issues:
-                print(issue)
-            return 0 if not issues else 1
+        vp.atomic_save_json(path, {"v": 2})
+        self.assertEqual(vp.load_json(path)["v"], 2)
 
-        if args.command == "list":
-            cmd_list()
-            return 0
+    def test_empty_dict_and_valid_json_output(self) -> None:
+        empty_path = self.tmp_dir / "empty.json"
+        vp.atomic_save_json(empty_path, {})
+        self.assertEqual(vp.load_json(empty_path), {})
 
-        if args.command == "info":
-            cmd_info(args.package)
-            return 0
+        nested_path = self.tmp_dir / "nested.json"
+        vp.atomic_save_json(nested_path, {"nested": {"a": [1, 2, 3]}})
+        parsed = json.loads(nested_path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["nested"]["a"], [1, 2, 3])
 
-        if args.command == "search":
-            cmd_search(args.query)
-            return 0
+    def test_load_missing_file_returns_empty_dict(self) -> None:
+        self.assertEqual(vp.load_json("/nonexistent/missing.json"), {})
 
-        if args.command == "run":
-            pkg_args = args.args[1:] if args.args and args.args[0] == "--" else args.args
-            SandboxEngine(args.package).launch(pkg_args)
-            return 0
 
-        return 1
+# ---------------------------------------------------------------------------
+# Dependency resolution & version constraints
+# ---------------------------------------------------------------------------
 
-    except VeroPkgError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+
+class TestDependencyResolver(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self.resolver = vp.DependencyResolver(REPO)
+
+    def test_resolve_single_and_standalone(self) -> None:
+        self.assertEqual(self.resolver.resolve("glibc"), ["glibc"])
+        self.assertEqual(self.resolver.resolve("standalone"), ["standalone"])
+
+    def test_resolve_transitive_order_and_uniqueness(self) -> None:
+        plan = self.resolver.resolve("firefox")
+        for pkg in ("glibc", "wayland", "mesa", "firefox"):
+            self.assertIn(pkg, plan)
+        self.assertEqual(len(plan), len(set(plan)))
+        self.assertLess(plan.index("glibc"), plan.index("wayland"))
+        self.assertLess(plan.index("wayland"), plan.index("mesa"))
+        self.assertLess(plan.index("mesa"), plan.index("firefox"))
+
+    def test_unknown_package_raises(self) -> None:
+        with self.assertRaises(vp.PackageNotFoundError):
+            self.resolver.resolve("__nonexistent__")
+
+    def test_circular_dependencies_raise(self) -> None:
+        cycles = {
+            "self": {"a": {"version": "1", "deps": ["a"], "url": "demo", "sha256": "demo"}},
+            "two_way": {
+                "a": {"version": "1", "deps": ["b"], "url": "demo", "sha256": "demo"},
+                "b": {"version": "1", "deps": ["a"], "url": "demo", "sha256": "demo"},
+            },
+            "three_way": {
+                "a": {"version": "1", "deps": ["b"], "url": "demo", "sha256": "demo"},
+                "b": {"version": "1", "deps": ["c"], "url": "demo", "sha256": "demo"},
+                "c": {"version": "1", "deps": ["a"], "url": "demo", "sha256": "demo"},
+            },
+        }
+        for label, repo in cycles.items():
+            with self.subTest(cycle=label):
+                with self.assertRaises(vp.DependencyError):
+                    vp.DependencyResolver(repo).resolve("a")
+
+    def test_missing_dependency_raises(self) -> None:
+        broken = {"pkg": {"version": "1", "deps": ["ghost"], "url": "demo", "sha256": "demo"}}
+        with self.assertRaises(vp.DependencyError):
+            vp.DependencyResolver(broken).resolve("pkg")
+
+    def test_reverse_deps(self) -> None:
+        installed = {"wayland": {}, "mesa": {}}
+        dependents = self.resolver.reverse_deps("glibc", installed)
+        self.assertIn("wayland", dependents)
+        self.assertIn("mesa", dependents)
+        self.assertNotIn("firefox", dependents)
+
+        self.assertEqual(self.resolver.reverse_deps("firefox", {}), [])
+        self.assertEqual(self.resolver.reverse_deps("firefox", {"firefox": {}}), [])
+
+    def test_version_constraints(self) -> None:
+        ok_repo = {
+            "glibc": {"version": "2.38", "deps": [], "url": "demo", "sha256": "demo"},
+            "app":   {"version": "1.0",  "deps": ["glibc>=2.38"], "url": "demo", "sha256": "demo"},
+        }
+        self.assertEqual(vp.DependencyResolver(ok_repo).resolve("app"), ["glibc", "app"])
+        self.assertEqual(vp.DependencyResolver(ok_repo).reverse_deps("glibc", {"app": {}}), ["app"])
+
+        bad_repo = {
+            "glibc": {"version": "2.38", "deps": [], "url": "demo", "sha256": "demo"},
+            "app":   {"version": "1.0",  "deps": ["glibc>=2.40"], "url": "demo", "sha256": "demo"},
+        }
+        with self.assertRaises(vp.DependencyError):
+            vp.DependencyResolver(bad_repo).resolve("app")
+
+
+# ---------------------------------------------------------------------------
+# Archive extraction security
+# ---------------------------------------------------------------------------
+
+
+class TestSafeExtract(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp_dir = Path(self._tmpdir.name)
+        self.staging = self.tmp_dir / "staging"
+        self.staging.mkdir()
+
+    def _extract(self, populate: Callable[[tarfile.TarFile], None]) -> list[str]:
+        archive = build_tar_gz(self.tmp_dir / "pkg.tar.gz", populate)
+        with tarfile.open(archive) as tar:
+            return vp.safe_extract(tar, str(self.staging))
+
+    def test_normal_and_multiple_files(self) -> None:
+        members = [
+            ("usr/bin/foo", b"foo"),
+            ("usr/bin/bar", b"bar"),
+            ("etc/config", b"config"),
+        ]
+
+        def add_all(tar: tarfile.TarFile) -> None:
+            for name, content in members:
+                add_bytes_member(tar, name, content)
+
+        files = self._extract(add_all)
+        for name, _ in members:
+            self.assertIn(name, files)
+            self.assertTrue((self.staging / name).exists())
+
+    def test_traversal_blocked(self) -> None:
+        with self.assertRaises(vp.SecurityError):
+            self._extract(lambda tar: add_bytes_member(tar, "../../../etc/evil", b"evil"))
+
+    def test_symlink_blocked(self) -> None:
+        def add_symlink(tar: tarfile.TarFile) -> None:
+            info = tarfile.TarInfo(name="usr/bin/evil")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/etc/passwd"
+            tar.addfile(info)
+
+        with self.assertRaises(vp.SecurityError):
+            self._extract(add_symlink)
+
+    def test_hardlink_blocked(self) -> None:
+        def add_hardlink(tar: tarfile.TarFile) -> None:
+            add_bytes_member(tar, "target.txt", b"hello")
+            link = tarfile.TarInfo(name="usr/bin/evil-link")
+            link.type = tarfile.LNKTYPE
+            link.linkname = "target.txt"
+            tar.addfile(link)
+
+        with self.assertRaises(vp.SecurityError):
+            self._extract(add_hardlink)
+
+    def test_oversized_member_blocked(self) -> None:
+        def add_huge(tar: tarfile.TarFile) -> None:
+            info = tarfile.TarInfo(name="huge")
+            info.size = vp.MAX_DOWNLOAD_BYTES + 1
+            tar.addfile(info, io.BytesIO(b""))
+
+        with self.assertRaises(vp.SecurityError):
+            self._extract(add_huge)
+
+
+# ---------------------------------------------------------------------------
+# Transactions, sandbox & locking
+# ---------------------------------------------------------------------------
+
+
+class TestTransaction(IsolatedVeroPkgTestCase):
+
+    def test_commit_keeps_changes(self) -> None:
+        target = self.base_dir / "file.txt"
+        target.write_text("original", encoding="utf-8")
+
+        with vp.Transaction() as tx:
+            tx.backup(target)
+            target.write_text("modified", encoding="utf-8")
+            tx.commit()
+
+        self.assertEqual(target.read_text(encoding="utf-8"), "modified")
+
+    def test_exception_restores_backup_and_removes_created_files(self) -> None:
+        existing = self.base_dir / "existing.txt"
+        existing.write_text("original", encoding="utf-8")
+        created = self.base_dir / "new_file.txt"
+
+        with self.assertRaises(RuntimeError):
+            with vp.Transaction() as tx:
+                tx.backup(existing)
+                existing.write_text("modified", encoding="utf-8")
+                created.write_text("new", encoding="utf-8")
+                tx.register_created(created)
+                raise RuntimeError("boom")
+
+        self.assertEqual(existing.read_text(encoding="utf-8"), "original")
+        self.assertFalse(created.exists())
+
+
+class TestSandboxEngine(unittest.TestCase):
+
+    def test_bwrap_command_flags(self) -> None:
+        cmd = vp.SandboxEngine("firefox").build_cmd()
+        self.assertEqual(cmd[0], "bwrap")
+        self.assertIn("--unshare-net", cmd)
+        self.assertIn("--die-with-parent", cmd)
+        self.assertIn("firefox", cmd[-1])
+
+    def test_invalid_name_raises(self) -> None:
+        with self.assertRaises(vp.ValidationError):
+            vp.SandboxEngine("../../evil")
+
+    def test_missing_bwrap_raises_veropkg_error(self) -> None:
+        engine = vp.SandboxEngine("firefox")
+        with patch("os.execvp", side_effect=FileNotFoundError):
+            with self.assertRaises(vp.VeroPkgError):
+                engine.launch()
+
+
+class TestPackageLock(IsolatedVeroPkgTestCase):
+
+    def test_lock_creates_lockfile(self) -> None:
+        with vp.PackageLock():
+            self.assertTrue(vp.LOCKFILE.exists())
+
+    @unittest.skipUnless(vp.HAS_FCNTL, "fcntl not available")
+    def test_double_lock_raises_lock_error(self) -> None:
+        with vp.PackageLock():
+            with self.assertRaises(vp.LockError):
+                with vp.PackageLock():
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# Install / upgrade / remove lifecycle
+# ---------------------------------------------------------------------------
+
+
+class TestInstallRemoveUpgradeCycle(IsolatedVeroPkgTestCase):
+
+    def test_install_single_and_idempotent(self) -> None:
+        vp.Installer(REPO).install("glibc")
+        vp.Installer(REPO).install("glibc")
+
+        installed = vp.load_json(vp.INSTALLED_DB)
+        self.assertIn("glibc", installed)
+        self.assertEqual(installed["glibc"]["version"], "2.38")
+        self.assertFalse(installed["glibc"]["auto_installed"])
+
+    def test_install_pulls_dependencies_as_auto(self) -> None:
+        vp.Installer(REPO).install("firefox")
+        installed = vp.load_json(vp.INSTALLED_DB)
+        for pkg in ("glibc", "wayland", "mesa", "firefox"):
+            self.assertIn(pkg, installed)
+        self.assertTrue(installed["glibc"]["auto_installed"])
+        self.assertFalse(installed["firefox"]["auto_installed"])
+
+    def test_remove_standalone(self) -> None:
+        vp.Installer(REPO).install("standalone")
+        vp.Remover(REPO).remove("standalone")
+        self.assertNotIn("standalone", vp.load_json(vp.INSTALLED_DB))
+
+    def test_remove_unknown_is_noop(self) -> None:
+        vp.Remover(REPO).remove("nonexistent")
+
+    def test_remove_blocked_by_dependent(self) -> None:
+        vp.Installer(REPO).install("firefox")
+        vp.Remover(REPO).remove("glibc")
+        self.assertIn("glibc", vp.load_json(vp.INSTALLED_DB))
+
+    def test_autoremove_cleans_orphans(self) -> None:
+        vp.Installer(REPO).install("firefox")
+        vp.Remover(REPO).remove("firefox", force=True)
+        vp.Remover(REPO).autoremove()
+        self.assertEqual(vp.load_json(vp.INSTALLED_DB), {})
+
+    def test_upgrade_updates_version_and_cleans_orphans(self) -> None:
+        v1_repo = {"app": {"version": "1.0", "deps": [], "url": "demo", "sha256": "demo"}}
+        vp.Installer(v1_repo).install("app")
+
+        old_file = vp.SYSTEM_ROOT / "usr/bin/app-old"
+        old_file.write_text("old", encoding="utf-8")
+        installed = vp.load_json(vp.INSTALLED_DB)
+        files_db = vp.load_json(vp.FILES_DB)
+        installed["app"]["files"].append(str(old_file))
+        files_db[str(old_file)] = "app"
+        vp.atomic_save_json(vp.INSTALLED_DB, installed)
+        vp.atomic_save_json(vp.FILES_DB, files_db)
+
+        v2_repo = {"app": {"version": "2.0", "deps": [], "url": "demo", "sha256": "demo"}}
+        vp.Upgrader(v2_repo).upgrade_all()
+
+        updated = vp.load_json(vp.INSTALLED_DB)
+        self.assertEqual(updated["app"]["version"], "2.0")
+        self.assertFalse(old_file.exists())
+        self.assertNotIn(str(old_file), vp.load_json(vp.FILES_DB))
+
+
+# ---------------------------------------------------------------------------
+# Repository sync & download security
+# ---------------------------------------------------------------------------
+
+
+class TestRepositoryAndDownloadSecurity(IsolatedVeroPkgTestCase):
+
+    def test_sync_updates_repo(self) -> None:
+        payload = json.dumps({"pkg": {"version": "9.9", "deps": [], "url": "demo", "sha256": "demo"}}).encode()
+        resp = make_mock_response(body=payload)
+
+        with patch("urllib.request.urlopen", return_value=resp):
+            repo = vp.Repository()
+            repo.sync()
+
+        loaded = vp.load_json(vp.REPO_DB)
+        self.assertEqual(loaded["pkg"]["version"], "9.9")
+
+    def test_sync_failure_preserves_cached_repo(self) -> None:
+        vp.atomic_save_json(vp.REPO_DB, {"cached_pkg": {"version": "1.0", "deps": [], "url": "demo", "sha256": "demo"}})
+        with patch("urllib.request.urlopen", side_effect=OSError("network error")):
+            repo = vp.Repository()
+            repo.sync()
+
+        self.assertIn("cached_pkg", vp.load_json(vp.REPO_DB))
+
+    def test_sync_exceeding_max_repo_bytes_raises(self) -> None:
+        resp = make_mock_response(body=b"x" * (vp.MAX_REPO_BYTES + 1))
+        with patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(vp.SecurityError):
+                vp.Repository().sync()
+
+    def test_real_url_requires_sha256(self) -> None:
+        bad_repo = {"pkg": {"version": "1.0", "deps": [], "url": "https://example.com/pkg.vpkg", "sha256": "demo"}}
+        with self.assertRaises(vp.ChecksumError):
+            vp.Installer(bad_repo).install("pkg")
+
+    def test_download_exceeding_max_bytes_raises(self) -> None:
+        resp = make_mock_response(headers={"Content-Length": "9999"})
+        dest = self.base_dir / "out.vpkg"
+        with patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(vp.SecurityError):
+                vp._download_to_file("https://example.com/big.vpkg", dest, max_bytes=1024)
+        self.assertFalse(dest.exists())
+
+
+# ---------------------------------------------------------------------------
+# PackageBuilder, local install, clean, verify, and CLI
+# ---------------------------------------------------------------------------
+
+
+class TestPackageBuilderAndMaintenance(IsolatedVeroPkgTestCase):
+
+    def test_build_install_local_and_verify(self) -> None:
+        src = self.base_dir / "pkg_src"
+        (src / "rootfs" / "usr" / "bin").mkdir(parents=True)
+        (src / "vero.json").write_text(
+            json.dumps({
+                "name": "hello-vero",
+                "version": "1.2.3",
+                "deps": ["glibc"],
+                "description": "Hello package",
+            }),
+            encoding="utf-8",
+        )
+        (src / "rootfs" / "usr" / "bin" / "hello-vero").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+
+        out_vpkg = self.base_dir / "hello-vero-1.2.3.vpkg"
+        built_path, digest = vp.PackageBuilder.build(src, out_vpkg)
+        self.assertTrue(built_path.exists())
+        self.assertEqual(digest, vp.sha256sum(built_path))
+
+        vp.Installer(REPO).install(str(built_path))
+        installed = vp.load_json(vp.INSTALLED_DB)
+        self.assertIn("hello-vero", installed)
+        self.assertIn("glibc", installed)
+        self.assertTrue((vp.SYSTEM_ROOT / "usr/bin/hello-vero").exists())
+        self.assertFalse((vp.SYSTEM_ROOT / vp.META_FILENAME).exists())
+
+        self.assertEqual(vp.verify_installed(), [])
+        (vp.SYSTEM_ROOT / "usr/bin/hello-vero").unlink()
+        self.assertEqual(len(vp.verify_installed("hello-vero")), 1)
+
+    def test_local_package_blocks_dep_removal_and_cleans_orphans_on_reinstall(self) -> None:
+        def make_vpkg(filename: str, version: str, files: dict[str, str], prefix: str = "") -> Path:
+            pkg_path = self.base_dir / filename
+            meta_bytes = json.dumps({
+                "name": "local-app",
+                "version": version,
+                "deps": ["glibc"],
+            }).encode("utf-8")
+
+            def populate(tar: tarfile.TarFile) -> None:
+                add_bytes_member(tar, f"{prefix}{vp.META_FILENAME}", meta_bytes)
+                for rel, body in files.items():
+                    add_bytes_member(tar, f"{prefix}{rel}", body.encode("utf-8"))
+
+            return build_tar_gz(pkg_path, populate)
+
+        v1 = make_vpkg("local-app-1.0.vpkg", "1.0", {"usr/bin/app": "v1", "usr/bin/old-tool": "old"}, prefix="./")
+        vp.Installer(REPO).install(str(v1))
+        self.assertFalse((vp.SYSTEM_ROOT / vp.META_FILENAME).exists())
+
+        # glibc was auto-installed for local-app; remove/autoremove must keep it.
+        vp.Remover(REPO).remove("glibc")
+        self.assertIn("glibc", vp.load_json(vp.INSTALLED_DB))
+        vp.Remover(REPO).autoremove()
+        self.assertIn("glibc", vp.load_json(vp.INSTALLED_DB))
+
+        # Reinstalling local-app 2.0 without old-tool removes old-tool cleanly.
+        v2 = make_vpkg("local-app-2.0.vpkg", "2.0", {"usr/bin/app": "v2"})
+        vp.Installer(REPO).install(str(v2))
+        self.assertFalse((vp.SYSTEM_ROOT / "usr/bin/old-tool").exists())
+        self.assertNotIn(str((vp.SYSTEM_ROOT / "usr/bin/old-tool").resolve()), vp.load_json(vp.FILES_DB))
+
+    def test_missing_local_vpkg_raises_package_not_found(self) -> None:
+        with self.assertRaises(vp.PackageNotFoundError):
+            vp.Installer(REPO).install(str(self.base_dir / "missing.vpkg"))
+
+    def test_sync_non_dict_json_raises_validation_error(self) -> None:
+        resp = make_mock_response(body=b"[]")
+        with patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(vp.ValidationError):
+                vp.Repository().sync()
+
+    def test_remove_rolls_back_on_db_save_failure(self) -> None:
+        vp.Installer(REPO).install("standalone")
+        bin_path = vp.SYSTEM_ROOT / "usr/bin/standalone"
+        self.assertTrue(bin_path.exists())
+
+        with patch.object(vp, "atomic_save_json", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                vp.Remover(REPO).remove("standalone")
+
+        self.assertTrue(bin_path.exists())
+        self.assertIn("standalone", vp.load_json(vp.INSTALLED_DB))
+
+    def test_clean_removes_cached_archives(self) -> None:
+        vp.Installer(REPO).install("standalone")
+        self.assertTrue(any(vp.CACHE_DIR.glob("*.vpkg")))
+
+        removed, _ = vp.cmd_clean(include_transactions=True)
+        self.assertGreaterEqual(removed, 1)
+        self.assertEqual(list(vp.CACHE_DIR.glob("*.vpkg")), [])
+
+    def test_help_does_not_create_data_dir(self) -> None:
+        fresh_root = self.base_dir / "should_not_exist"
+        with isolated_veropkg_paths(fresh_root, init_dirs=False):
+            with patch("sys.stdout", new_callable=io.StringIO):
+                vp.main([])
+        self.assertFalse(fresh_root.exists())
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    unittest.main(verbosity=2)
