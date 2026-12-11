@@ -1,12 +1,14 @@
-
+#!/usr/bin/env python3
 """
-test_veropkg.py — Comprehensive test suite for veropkg
+test_veropkg.py — Test suite for veropkg.
 
 Run:
     python -m pytest tests/test_veropkg.py -v
     # or
     python tests/test_veropkg.py
 """
+
+from __future__ import annotations
 
 import hashlib
 import io
@@ -16,631 +18,480 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
 from unittest.mock import MagicMock, patch
+
+# Ensure local veropkg is imported instead of any system-wide install.
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import veropkg as vp  
+import veropkg as vp  # noqa: E402
 
-def make_tar_gz(members: list[tuple[str, bytes]]) -> str:
-    """Return path to a temporary .tar.gz containing *members*."""
-    fd, path = tempfile.mkstemp(suffix=".tar.gz")
-    os.close(fd)
-    with tarfile.open(path, "w:gz") as tar:
-        for name, content in members:
-            info      = tarfile.TarInfo(name=name)
-            info.size = len(content)
-            tar.addfile(info, io.BytesIO(content))
-    return path
+# ---------------------------------------------------------------------------
+# Shared fixtures & helpers
+# ---------------------------------------------------------------------------
+
+REPO: dict[str, dict[str, Any]] = {
+    "glibc":      {"version": "2.38",  "deps": [],                   "url": "demo", "sha256": "demo"},
+    "wayland":    {"version": "1.22",  "deps": ["glibc"],            "url": "demo", "sha256": "demo"},
+    "mesa":       {"version": "24.0",  "deps": ["glibc", "wayland"], "url": "demo", "sha256": "demo"},
+    "firefox":    {"version": "123.0", "deps": ["mesa"],             "url": "demo", "sha256": "demo"},
+    "standalone": {"version": "1.0",   "deps": [],                   "url": "demo", "sha256": "demo"},
+}
+
+_PATH_ATTRS = (
+    "ROOT",
+    "CACHE_DIR",
+    "DB_DIR",
+    "TRANSACTION_DIR",
+    "LOCKFILE",
+    "INSTALLED_DB",
+    "FILES_DB",
+    "REPO_DB",
+    "SYSTEM_ROOT",
+)
 
 
-def make_symlink_tar() -> str:
-    fd, path = tempfile.mkstemp(suffix=".tar.gz")
-    os.close(fd)
-    with tarfile.open(path, "w:gz") as tar:
-        info          = tarfile.TarInfo(name="usr/bin/evil")
-        info.type     = tarfile.SYMTYPE
-        info.linkname = "/etc/passwd"
-        tar.addfile(info)
-    return path
+@contextmanager
+def isolated_veropkg_paths(base: Path, init_dirs: bool = True) -> Iterator[Path]:
+    """Temporarily point all veropkg path globals at *base* and restore on exit."""
+    original = {attr: getattr(vp, attr) for attr in _PATH_ATTRS}
+    vp.ROOT = base
+    vp.CACHE_DIR = base / "cache"
+    vp.DB_DIR = base / "db"
+    vp.TRANSACTION_DIR = base / "transactions"
+    vp.LOCKFILE = base / "veropkg.lock"
+    vp.INSTALLED_DB = vp.DB_DIR / "installed.json"
+    vp.FILES_DB = vp.DB_DIR / "files.json"
+    vp.REPO_DB = vp.DB_DIR / "repo.json"
+    vp.SYSTEM_ROOT = base / "system"
+    if init_dirs:
+        vp.ensure_dirs()
+    try:
+        yield base
+    finally:
+        for attr, value in original.items():
+            setattr(vp, attr, value)
 
 
-def make_hardlink_tar() -> str:
-    fd, path = tempfile.mkstemp(suffix=".tar.gz")
-    os.close(fd)
-    with tarfile.open(path, "w:gz") as tar:
-        # First add a normal file so the hard-link has a target
-        info      = tarfile.TarInfo(name="target.txt")
-        info.size = 5
-        tar.addfile(info, io.BytesIO(b"hello"))
-        # Now add the hard-link
-        link      = tarfile.TarInfo(name="usr/bin/evil-link")
-        link.type = tarfile.LNKTYPE
-        link.linkname = "target.txt"
-        tar.addfile(link)
-    return path
+class IsolatedVeroPkgTestCase(unittest.TestCase):
+    """Base TestCase providing an isolated temporary veropkg root."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.base_dir = Path(self._tmpdir.name)
+        ctx = isolated_veropkg_paths(self.base_dir, init_dirs=True)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
+
+def build_tar_gz(tar_path: Path, populate: Callable[[tarfile.TarFile], None]) -> Path:
+    """Create a `.tar.gz` at *tar_path* using *populate* and return *tar_path*."""
+    with tarfile.open(tar_path, "w:gz") as tar:
+        populate(tar)
+    return tar_path
+
+
+def add_bytes_member(tar: tarfile.TarFile, name: str, content: bytes) -> None:
+    """Add an in-memory regular file member to *tar*."""
+    info = tarfile.TarInfo(name=name)
+    info.size = len(content)
+    tar.addfile(info, io.BytesIO(content))
+
+
+def make_mock_response(
+    *,
+    status: int = 200,
+    body: bytes = b"",
+    headers: Optional[dict[str, str]] = None,
+) -> MagicMock:
+    """Build a mock `urllib.request.urlopen` context-manager response."""
+    resp = MagicMock()
+    resp.__enter__ = lambda s: s
+    resp.__exit__ = MagicMock(return_value=False)
+    resp.status = status
+    resp.headers = headers or {}
+    resp.read = MagicMock(return_value=body)
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Input validation & path safety
+# ---------------------------------------------------------------------------
 
 
 class TestValidatePackageName(unittest.TestCase):
 
     VALID = ["firefox", "lib32-glibc", "python3.11", "pkg+ext", "a", "X1"]
     INVALID = [
-        "",                   # empty
-        "../../etc/passwd",   # traversal
-        "/absolute",          # absolute path
-        "-starts-with-dash",  # leading dash
-        "pkg;rm -rf /",       # shell injection
-        "pkg$(whoami)",       # command substitution
-        "`id`",               # backtick injection
-        "a" * 129,            # too long
-        "has space",          # whitespace
-        "has\nnewline",       # newline
+        "",
+        "../../etc/passwd",
+        "/absolute",
+        "-starts-with-dash",
+        "pkg;rm -rf /",
+        "pkg$(whoami)",
+        "`id`",
+        "a" * 129,
+        "has space",
+        "has\nnewline",
     ]
 
-    def test_valid(self):
+    def test_valid_names_accepted(self) -> None:
         for name in self.VALID:
             with self.subTest(name=name):
-                self.assertEqual(vp.validate_package_name(name), name)
+                result = vp.validate_package_name(name)
+                self.assertIsInstance(result, str)
+                self.assertEqual(result, name)
 
-    def test_invalid(self):
+    def test_invalid_names_rejected(self) -> None:
         for name in self.INVALID:
             with self.subTest(name=repr(name[:30])):
                 with self.assertRaises(vp.ValidationError):
                     vp.validate_package_name(name)
 
-    def test_returns_same_string(self):
-        result = vp.validate_package_name("firefox")
-        self.assertIsInstance(result, str)
-        self.assertEqual(result, "firefox")
-        
+
 class TestIsSafePath(unittest.TestCase):
 
-    def test_child(self):
-        self.assertTrue(vp.is_safe_path("/tmp", "/tmp/example"))
-
-    def test_nested_child(self):
-        self.assertTrue(vp.is_safe_path("/tmp", "/tmp/a/b/c"))
-
-    def test_same_path(self):
-        self.assertTrue(vp.is_safe_path("/tmp", "/tmp"))
+    def test_allowed_paths(self) -> None:
+        for target in ("/tmp/example", "/tmp/a/b/c", "/tmp"):
+            with self.subTest(target=target):
+                self.assertTrue(vp.is_safe_path("/tmp", target))
 
     @unittest.skipIf(os.name == "nt", "POSIX only")
-    def test_traversal(self):
-        self.assertFalse(vp.is_safe_path("/tmp", "/etc/passwd"))
+    def test_posix_traversal_blocked(self) -> None:
+        for target in ("/etc/passwd", "/tmp/../etc/passwd"):
+            with self.subTest(target=target):
+                self.assertFalse(vp.is_safe_path("/tmp", target))
 
-    @unittest.skipIf(os.name == "nt", "POSIX only")
-    def test_normalised_traversal(self):
-        self.assertFalse(vp.is_safe_path("/tmp", "/tmp/../etc/passwd"))
-
-    def test_prefix_collision(self):
-        # /tmp2 must NOT be considered inside /tmp
+    def test_prefix_collision_blocked(self) -> None:
         self.assertFalse(vp.is_safe_path("/tmp", "/tmp2/file"))
-
-    def test_prefix_collision_single_char(self):
         self.assertFalse(vp.is_safe_path("/a", "/ab/file"))
+
+
+# ---------------------------------------------------------------------------
+# Hashing & JSON persistence
+# ---------------------------------------------------------------------------
+
 
 class TestSha256sum(unittest.TestCase):
 
-    def _tmp(self, content: bytes) -> str:
-        fd, path = tempfile.mkstemp()
-        os.write(fd, content)
-        os.close(fd)
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp_dir = Path(self._tmpdir.name)
+
+    def _write_sample(self, name: str, content: bytes) -> Path:
+        path = self.tmp_dir / name
+        path.write_bytes(content)
         return path
 
-    def test_known_hash(self):
-        path = self._tmp(b"hello world")
-        try:
-            expected = hashlib.sha256(b"hello world").hexdigest()
-            self.assertEqual(vp.sha256sum(path), expected)
-        finally:
-            os.unlink(path)
+    def test_known_and_empty_hashes(self) -> None:
+        for idx, payload in enumerate((b"hello world", b"")):
+            with self.subTest(payload=payload):
+                path = self._write_sample(f"sample_{idx}.bin", payload)
+                expected = hashlib.sha256(payload).hexdigest()
+                self.assertEqual(vp.sha256sum(path), expected)
 
-    def test_empty_file(self):
-        path = self._tmp(b"")
-        try:
-            self.assertEqual(vp.sha256sum(path), hashlib.sha256(b"").hexdigest())
-        finally:
-            os.unlink(path)
+    def test_digest_format_is_64_hex_chars(self) -> None:
+        path = self._write_sample("data.bin", b"data")
+        self.assertRegex(vp.sha256sum(path), r"^[0-9a-f]{64}$")
 
-    def test_returns_64_hex_chars(self):
-        path = self._tmp(b"data")
-        try:
-            result = vp.sha256sum(path)
-            self.assertRegex(result, r'^[0-9a-f]{64}$')
-        finally:
-            os.unlink(path)
 
 class TestJsonIO(unittest.TestCase):
 
-    def test_roundtrip(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "data.json"
-            vp.atomic_save_json(p, {"k": "v", "n": 1})
-            self.assertEqual(vp.load_json(p), {"k": "v", "n": 1})
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp_dir = Path(self._tmpdir.name)
 
-    def test_overwrite(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "data.json"
-            vp.atomic_save_json(p, {"v": 1})
-            vp.atomic_save_json(p, {"v": 2})
-            self.assertEqual(vp.load_json(p)["v"], 2)
+    def test_roundtrip_and_overwrite(self) -> None:
+        path = self.tmp_dir / "data.json"
+        vp.atomic_save_json(path, {"k": "v", "n": 1})
+        self.assertEqual(vp.load_json(path), {"k": "v", "n": 1})
 
-    def test_empty_dict(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "empty.json"
-            vp.atomic_save_json(p, {})
-            self.assertEqual(vp.load_json(p), {})
+        vp.atomic_save_json(path, {"v": 2})
+        self.assertEqual(vp.load_json(path)["v"], 2)
 
-    def test_load_missing_file(self):
+    def test_empty_dict_and_valid_json_output(self) -> None:
+        empty_path = self.tmp_dir / "empty.json"
+        vp.atomic_save_json(empty_path, {})
+        self.assertEqual(vp.load_json(empty_path), {})
+
+        nested_path = self.tmp_dir / "nested.json"
+        vp.atomic_save_json(nested_path, {"nested": {"a": [1, 2, 3]}})
+        parsed = json.loads(nested_path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["nested"]["a"], [1, 2, 3])
+
+    def test_load_missing_file_returns_empty_dict(self) -> None:
         self.assertEqual(vp.load_json("/nonexistent/missing.json"), {})
 
-    def test_produces_valid_json(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "data.json"
-            vp.atomic_save_json(p, {"nested": {"a": [1, 2, 3]}})
-            with open(p) as f:
-                parsed = json.load(f)   # should not raise
-            self.assertEqual(parsed["nested"]["a"], [1, 2, 3])
 
-REPO = {
-    "glibc":   {"version": "2.38",  "deps": [],                   "url": "demo", "sha256": "demo"},
-    "wayland": {"version": "1.22",  "deps": ["glibc"],            "url": "demo", "sha256": "demo"},
-    "mesa":    {"version": "24.0",  "deps": ["glibc", "wayland"], "url": "demo", "sha256": "demo"},
-    "firefox": {"version": "123.0", "deps": ["mesa"],             "url": "demo", "sha256": "demo"},
-    "standalone": {"version": "1.0", "deps": [],                  "url": "demo", "sha256": "demo"},
-}
+# ---------------------------------------------------------------------------
+# Dependency resolution & version constraints
+# ---------------------------------------------------------------------------
 
 
 class TestDependencyResolver(unittest.TestCase):
 
-    def setUp(self):
-        self.r = vp.DependencyResolver(REPO)
+    def setUp(self) -> None:
+        self.resolver = vp.DependencyResolver(REPO)
 
-    def test_resolve_single(self):
-        self.assertEqual(self.r.resolve("glibc"), ["glibc"])
+    def test_resolve_single_and_standalone(self) -> None:
+        self.assertEqual(self.resolver.resolve("glibc"), ["glibc"])
+        self.assertEqual(self.resolver.resolve("standalone"), ["standalone"])
 
-    def test_resolve_standalone(self):
-        self.assertEqual(self.r.resolve("standalone"), ["standalone"])
-
-    def test_resolve_firefox_contains_all(self):
-        plan = self.r.resolve("firefox")
+    def test_resolve_transitive_order_and_uniqueness(self) -> None:
+        plan = self.resolver.resolve("firefox")
         for pkg in ("glibc", "wayland", "mesa", "firefox"):
-            with self.subTest(pkg=pkg):
-                self.assertIn(pkg, plan)
-
-    def test_resolve_firefox_order(self):
-        plan = self.r.resolve("firefox")
-        self.assertLess(plan.index("glibc"),   plan.index("wayland"))
-        self.assertLess(plan.index("wayland"),  plan.index("mesa"))
-        self.assertLess(plan.index("mesa"),     plan.index("firefox"))
-
-    def test_resolve_no_duplicates(self):
-        plan = self.r.resolve("firefox")
+            self.assertIn(pkg, plan)
         self.assertEqual(len(plan), len(set(plan)))
+        self.assertLess(plan.index("glibc"), plan.index("wayland"))
+        self.assertLess(plan.index("wayland"), plan.index("mesa"))
+        self.assertLess(plan.index("mesa"), plan.index("firefox"))
 
-    def test_unknown_package(self):
+    def test_unknown_package_raises(self) -> None:
         with self.assertRaises(vp.PackageNotFoundError):
-            self.r.resolve("__nonexistent__")
+            self.resolver.resolve("__nonexistent__")
 
-    def _circular(self, repo):
-        with self.assertRaises(vp.DependencyError):
-            vp.DependencyResolver(repo).resolve(next(iter(repo)))
-
-    def test_direct_cycle(self):
-        self._circular({
-            "a": {"version": "1", "deps": ["b"], "url": "demo", "sha256": "demo"},
-            "b": {"version": "1", "deps": ["a"], "url": "demo", "sha256": "demo"},
-        })
-
-    def test_self_cycle(self):
-        self._circular({
-            "a": {"version": "1", "deps": ["a"], "url": "demo", "sha256": "demo"},
-        })
-
-    def test_three_way_cycle(self):
-        self._circular({
-            "a": {"version": "1", "deps": ["b"], "url": "demo", "sha256": "demo"},
-            "b": {"version": "1", "deps": ["c"], "url": "demo", "sha256": "demo"},
-            "c": {"version": "1", "deps": ["a"], "url": "demo", "sha256": "demo"},
-        })
-
-    def test_missing_dep_raises(self):
-        broken = {
-            "pkg": {"version": "1", "deps": ["ghost"], "url": "demo", "sha256": "demo"},
+    def test_circular_dependencies_raise(self) -> None:
+        cycles = {
+            "self": {"a": {"version": "1", "deps": ["a"], "url": "demo", "sha256": "demo"}},
+            "two_way": {
+                "a": {"version": "1", "deps": ["b"], "url": "demo", "sha256": "demo"},
+                "b": {"version": "1", "deps": ["a"], "url": "demo", "sha256": "demo"},
+            },
+            "three_way": {
+                "a": {"version": "1", "deps": ["b"], "url": "demo", "sha256": "demo"},
+                "b": {"version": "1", "deps": ["c"], "url": "demo", "sha256": "demo"},
+                "c": {"version": "1", "deps": ["a"], "url": "demo", "sha256": "demo"},
+            },
         }
+        for label, repo in cycles.items():
+            with self.subTest(cycle=label):
+                with self.assertRaises(vp.DependencyError):
+                    vp.DependencyResolver(repo).resolve("a")
+
+    def test_missing_dependency_raises(self) -> None:
+        broken = {"pkg": {"version": "1", "deps": ["ghost"], "url": "demo", "sha256": "demo"}}
         with self.assertRaises(vp.DependencyError):
             vp.DependencyResolver(broken).resolve("pkg")
 
-    def test_reverse_deps(self):
+    def test_reverse_deps(self) -> None:
         installed = {"wayland": {}, "mesa": {}}
-        result = self.r.reverse_deps("glibc", installed)
-        self.assertIn("wayland", result)
-        self.assertIn("mesa", result)
-        self.assertNotIn("firefox", result)  
-    def test_reverse_deps_empty(self):
-        self.assertEqual(self.r.reverse_deps("firefox", {}), [])
+        dependents = self.resolver.reverse_deps("glibc", installed)
+        self.assertIn("wayland", dependents)
+        self.assertIn("mesa", dependents)
+        self.assertNotIn("firefox", dependents)
 
-    def test_reverse_deps_leaf(self):
-        installed = {"firefox": {}}
-        
-        self.assertEqual(self.r.reverse_deps("firefox", installed), [])
+        self.assertEqual(self.resolver.reverse_deps("firefox", {}), [])
+        self.assertEqual(self.resolver.reverse_deps("firefox", {"firefox": {}}), [])
+
+    def test_version_constraints(self) -> None:
+        ok_repo = {
+            "glibc": {"version": "2.38", "deps": [], "url": "demo", "sha256": "demo"},
+            "app":   {"version": "1.0",  "deps": ["glibc>=2.38"], "url": "demo", "sha256": "demo"},
+        }
+        self.assertEqual(vp.DependencyResolver(ok_repo).resolve("app"), ["glibc", "app"])
+        self.assertEqual(vp.DependencyResolver(ok_repo).reverse_deps("glibc", {"app": {}}), ["app"])
+
+        bad_repo = {
+            "glibc": {"version": "2.38", "deps": [], "url": "demo", "sha256": "demo"},
+            "app":   {"version": "1.0",  "deps": ["glibc>=2.40"], "url": "demo", "sha256": "demo"},
+        }
+        with self.assertRaises(vp.DependencyError):
+            vp.DependencyResolver(bad_repo).resolve("app")
+
+
+# ---------------------------------------------------------------------------
+# Archive extraction security
+# ---------------------------------------------------------------------------
+
 
 class TestSafeExtract(unittest.TestCase):
 
-    def test_normal_extraction(self):
-        path = make_tar_gz([("usr/bin/hello", b"#!/bin/sh\necho hi\n")])
-        try:
-            with tempfile.TemporaryDirectory() as staging:
-                with tarfile.open(path) as tar:
-                    files = vp.safe_extract(tar, staging)
-                self.assertIn("usr/bin/hello", files)
-                self.assertTrue((Path(staging) / "usr/bin/hello").exists())
-        finally:
-            os.unlink(path)
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp_dir = Path(self._tmpdir.name)
+        self.staging = self.tmp_dir / "staging"
+        self.staging.mkdir()
 
-    def test_path_traversal_blocked(self):
-        path = make_tar_gz([("../../../etc/evil", b"evil")])
-        try:
-            with tempfile.TemporaryDirectory() as staging:
-                with tarfile.open(path) as tar:
-                    with self.assertRaises(vp.SecurityError):
-                        vp.safe_extract(tar, staging)
-        finally:
-            os.unlink(path)
+    def _extract(self, populate: Callable[[tarfile.TarFile], None]) -> list[str]:
+        archive = build_tar_gz(self.tmp_dir / "pkg.tar.gz", populate)
+        with tarfile.open(archive) as tar:
+            return vp.safe_extract(tar, str(self.staging))
 
-    def test_symlink_blocked(self):
-        path = make_symlink_tar()
-        try:
-            with tempfile.TemporaryDirectory() as staging:
-                with tarfile.open(path) as tar:
-                    with self.assertRaises(vp.SecurityError):
-                        vp.safe_extract(tar, staging)
-        finally:
-            os.unlink(path)
-
-    def test_hardlink_blocked(self):
-        path = make_hardlink_tar()
-        try:
-            with tempfile.TemporaryDirectory() as staging:
-                with tarfile.open(path) as tar:
-                    with self.assertRaises(vp.SecurityError):
-                        vp.safe_extract(tar, staging)
-        finally:
-            os.unlink(path)
-
-    def test_multiple_files(self):
+    def test_normal_and_multiple_files(self) -> None:
         members = [
             ("usr/bin/foo", b"foo"),
             ("usr/bin/bar", b"bar"),
-            ("etc/config",  b"config"),
+            ("etc/config", b"config"),
         ]
-        path = make_tar_gz(members)
-        try:
-            with tempfile.TemporaryDirectory() as staging:
-                with tarfile.open(path) as tar:
-                    files = vp.safe_extract(tar, staging)
-                for name, _ in members:
-                    self.assertIn(name, files)
-        finally:
-            os.unlink(path)
 
-    def test_oversized_file_blocked(self):
-        """A member whose declared size exceeds MAX_DOWNLOAD_BYTES is rejected."""
-        fd, path = tempfile.mkstemp(suffix=".tar.gz")
-        os.close(fd)
-        with tarfile.open(path, "w:gz") as tar:
-            info      = tarfile.TarInfo(name="huge")
+        def add_all(tar: tarfile.TarFile) -> None:
+            for name, content in members:
+                add_bytes_member(tar, name, content)
+
+        files = self._extract(add_all)
+        for name, _ in members:
+            self.assertIn(name, files)
+            self.assertTrue((self.staging / name).exists())
+
+    def test_traversal_blocked(self) -> None:
+        with self.assertRaises(vp.SecurityError):
+            self._extract(lambda tar: add_bytes_member(tar, "../../../etc/evil", b"evil"))
+
+    def test_symlink_blocked(self) -> None:
+        def add_symlink(tar: tarfile.TarFile) -> None:
+            info = tarfile.TarInfo(name="usr/bin/evil")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/etc/passwd"
+            tar.addfile(info)
+
+        with self.assertRaises(vp.SecurityError):
+            self._extract(add_symlink)
+
+    def test_hardlink_blocked(self) -> None:
+        def add_hardlink(tar: tarfile.TarFile) -> None:
+            add_bytes_member(tar, "target.txt", b"hello")
+            link = tarfile.TarInfo(name="usr/bin/evil-link")
+            link.type = tarfile.LNKTYPE
+            link.linkname = "target.txt"
+            tar.addfile(link)
+
+        with self.assertRaises(vp.SecurityError):
+            self._extract(add_hardlink)
+
+    def test_oversized_member_blocked(self) -> None:
+        def add_huge(tar: tarfile.TarFile) -> None:
+            info = tarfile.TarInfo(name="huge")
             info.size = vp.MAX_DOWNLOAD_BYTES + 1
-        
             tar.addfile(info, io.BytesIO(b""))
-        try:
-            with tempfile.TemporaryDirectory() as staging:
-                with tarfile.open(path) as tar:
-                    with self.assertRaises(vp.SecurityError):
-                        vp.safe_extract(tar, staging)
-        finally:
-            os.unlink(path)
 
-class TestTransaction(unittest.TestCase):
+        with self.assertRaises(vp.SecurityError):
+            self._extract(add_huge)
 
-    def _run(self, td):
-        """Helper: patch TRANSACTION_DIR, return the td path."""
-        original = vp.TRANSACTION_DIR
-        vp.TRANSACTION_DIR = Path(td)
-        return original
 
-    def test_commit_keeps_changes(self):
-        with tempfile.TemporaryDirectory() as td:
-            orig = self._run(td)
-            try:
-                f = Path(td) / "file.txt"
-                f.write_text("original")
+# ---------------------------------------------------------------------------
+# Transactions, sandbox & locking
+# ---------------------------------------------------------------------------
 
-                with vp.Transaction() as tx:
-                    tx.backup(f)
-                    f.write_text("modified")
-                    tx.commit()
 
-                self.assertEqual(f.read_text(), "modified")
-            finally:
-                vp.TRANSACTION_DIR = orig
+class TestTransaction(IsolatedVeroPkgTestCase):
 
-    def test_exception_triggers_rollback(self):
-        with tempfile.TemporaryDirectory() as td:
-            orig = self._run(td)
-            try:
-                f = Path(td) / "file.txt"
-                f.write_text("original")
+    def test_commit_keeps_changes(self) -> None:
+        target = self.base_dir / "file.txt"
+        target.write_text("original", encoding="utf-8")
 
-                try:
-                    with vp.Transaction() as tx:
-                        tx.backup(f)
-                        f.write_text("modified")
-                        raise RuntimeError("boom")
-                except RuntimeError:
-                    pass
+        with vp.Transaction() as tx:
+            tx.backup(target)
+            target.write_text("modified", encoding="utf-8")
+            tx.commit()
 
-                self.assertEqual(f.read_text(), "original")
-            finally:
-                vp.TRANSACTION_DIR = orig
+        self.assertEqual(target.read_text(encoding="utf-8"), "modified")
 
-    def test_created_files_removed_on_rollback(self):
-        with tempfile.TemporaryDirectory() as td:
-            orig = self._run(td)
-            try:
-                new_file = Path(td) / "new_file.txt"
+    def test_exception_restores_backup_and_removes_created_files(self) -> None:
+        existing = self.base_dir / "existing.txt"
+        existing.write_text("original", encoding="utf-8")
+        created = self.base_dir / "new_file.txt"
 
-                try:
-                    with vp.Transaction() as tx:
-                        new_file.write_text("new")
-                        tx.register_created(new_file)
-                        raise RuntimeError("abort")
-                except RuntimeError:
-                    pass
+        with self.assertRaises(RuntimeError):
+            with vp.Transaction() as tx:
+                tx.backup(existing)
+                existing.write_text("modified", encoding="utf-8")
+                created.write_text("new", encoding="utf-8")
+                tx.register_created(created)
+                raise RuntimeError("boom")
 
-                self.assertFalse(new_file.exists())
-            finally:
-                vp.TRANSACTION_DIR = orig
+        self.assertEqual(existing.read_text(encoding="utf-8"), "original")
+        self.assertFalse(created.exists())
+
 
 class TestSandboxEngine(unittest.TestCase):
 
-    def test_first_arg_is_bwrap(self):
-        e = vp.SandboxEngine("firefox")
-        self.assertEqual(e.build_cmd()[0], "bwrap")
+    def test_bwrap_command_flags(self) -> None:
+        cmd = vp.SandboxEngine("firefox").build_cmd()
+        self.assertEqual(cmd[0], "bwrap")
+        self.assertIn("--unshare-net", cmd)
+        self.assertIn("--die-with-parent", cmd)
+        self.assertIn("firefox", cmd[-1])
 
-    def test_unshare_net_present(self):
-        self.assertIn("--unshare-net", vp.SandboxEngine("firefox").build_cmd())
-
-    def test_die_with_parent_present(self):
-        self.assertIn("--die-with-parent", vp.SandboxEngine("firefox").build_cmd())
-
-    def test_invalid_name_raises(self):
+    def test_invalid_name_raises(self) -> None:
         with self.assertRaises(vp.ValidationError):
             vp.SandboxEngine("../../evil")
 
-    def test_last_arg_is_binary_path(self):
-        e = vp.SandboxEngine("firefox")
-        cmd = e.build_cmd()
-        self.assertIn("firefox", cmd[-1])
-
-    def test_bwrap_not_found(self):
-        e = vp.SandboxEngine("firefox")
+    def test_missing_bwrap_raises_veropkg_error(self) -> None:
+        engine = vp.SandboxEngine("firefox")
         with patch("os.execvp", side_effect=FileNotFoundError):
             with self.assertRaises(vp.VeroPkgError):
-                e.launch()
+                engine.launch()
 
-class TestPackageLock(unittest.TestCase):
 
-    def test_lock_and_release(self):
-        with tempfile.TemporaryDirectory() as td:
-            orig = vp.LOCKFILE
-            vp.LOCKFILE = Path(td) / "veropkg.lock"
-            try:
-                with vp.PackageLock():
-                    self.assertTrue(vp.LOCKFILE.exists())
-            finally:
-                vp.LOCKFILE = orig
+class TestPackageLock(IsolatedVeroPkgTestCase):
+
+    def test_lock_creates_lockfile(self) -> None:
+        with vp.PackageLock():
+            self.assertTrue(vp.LOCKFILE.exists())
 
     @unittest.skipUnless(vp.HAS_FCNTL, "fcntl not available")
-    def test_double_lock_raises(self):
-        with tempfile.TemporaryDirectory() as td:
-            orig = vp.LOCKFILE
-            vp.LOCKFILE = Path(td) / "veropkg.lock"
-            try:
+    def test_double_lock_raises_lock_error(self) -> None:
+        with vp.PackageLock():
+            with self.assertRaises(vp.LockError):
                 with vp.PackageLock():
-                    with self.assertRaises(vp.VeroPkgError):
-                        with vp.PackageLock():
-                            pass
-            finally:
-                vp.LOCKFILE = orig
+                    pass
 
-class TestInstallRemoveCycle(unittest.TestCase):
 
-    def setUp(self):
-        self._td = tempfile.mkdtemp()
-        # Patch all path constants to point into a temp directory
-        self._orig = {
-            "ROOT":            vp.ROOT,
-            "CACHE_DIR":       vp.CACHE_DIR,
-            "DB_DIR":          vp.DB_DIR,
-            "TRANSACTION_DIR": vp.TRANSACTION_DIR,
-            "LOCKFILE":        vp.LOCKFILE,
-            "INSTALLED_DB":    vp.INSTALLED_DB,
-            "FILES_DB":        vp.FILES_DB,
-            "REPO_DB":         vp.REPO_DB,
-            "SYSTEM_ROOT":     vp.SYSTEM_ROOT,
-        }
-        base = Path(self._td)
-        vp.ROOT            = base
-        vp.CACHE_DIR       = base / "cache"
-        vp.DB_DIR          = base / "db"
-        vp.TRANSACTION_DIR = base / "transactions"
-        vp.LOCKFILE        = base / "veropkg.lock"
-        vp.INSTALLED_DB    = base / "db" / "installed.json"
-        vp.FILES_DB        = base / "db" / "files.json"
-        vp.REPO_DB         = base / "db" / "repo.json"
-        vp.SYSTEM_ROOT     = base / "system"
-        vp.ensure_dirs()
+# ---------------------------------------------------------------------------
+# Install / upgrade / remove lifecycle
+# ---------------------------------------------------------------------------
 
-    def tearDown(self):
-        for k, v in self._orig.items():
-            setattr(vp, k, v)
-        import shutil
-        shutil.rmtree(self._td, ignore_errors=True)
 
-    def test_install_and_verify(self):
-        installer = vp.Installer(REPO)
-        installer.install("glibc")
+class TestInstallRemoveUpgradeCycle(IsolatedVeroPkgTestCase):
+
+    def test_install_single_and_idempotent(self) -> None:
+        vp.Installer(REPO).install("glibc")
+        vp.Installer(REPO).install("glibc")
+
         installed = vp.load_json(vp.INSTALLED_DB)
         self.assertIn("glibc", installed)
         self.assertEqual(installed["glibc"]["version"], "2.38")
         self.assertFalse(installed["glibc"]["auto_installed"])
 
-    def test_install_pulls_deps(self):
+    def test_install_pulls_dependencies_as_auto(self) -> None:
         vp.Installer(REPO).install("firefox")
         installed = vp.load_json(vp.INSTALLED_DB)
         for pkg in ("glibc", "wayland", "mesa", "firefox"):
             self.assertIn(pkg, installed)
-        
         self.assertTrue(installed["glibc"]["auto_installed"])
         self.assertFalse(installed["firefox"]["auto_installed"])
 
-    def test_install_idempotent(self):
-        vp.Installer(REPO).install("glibc")
-        vp.Installer(REPO).install("glibc")   
-        installed = vp.load_json(vp.INSTALLED_DB)
-        self.assertEqual(list(installed.keys()).count("glibc"), 1)
-
-    def test_remove(self):
+    def test_remove_standalone(self) -> None:
         vp.Installer(REPO).install("standalone")
         vp.Remover(REPO).remove("standalone")
-        installed = vp.load_json(vp.INSTALLED_DB)
-        self.assertNotIn("standalone", installed)
+        self.assertNotIn("standalone", vp.load_json(vp.INSTALLED_DB))
 
-    def test_remove_blocked_by_dependent(self):
+    def test_remove_unknown_is_noop(self) -> None:
+        vp.Remover(REPO).remove("nonexistent")
+
+    def test_remove_blocked_by_dependent(self) -> None:
         vp.Installer(REPO).install("firefox")
-        vp.Remover(REPO).remove("glibc") 
-        installed = vp.load_json(vp.INSTALLED_DB)
-        self.assertIn("glibc", installed)
+        vp.Remover(REPO).remove("glibc")
+        self.assertIn("glibc", vp.load_json(vp.INSTALLED_DB))
 
-    def test_remove_unknown(self):
-        """Removing an uninstalled package should not raise."""
-        vp.Remover(REPO).remove("nonexistent") 
-
-    def test_autoremove_cleans_orphans(self):
+    def test_autoremove_cleans_orphans(self) -> None:
         vp.Installer(REPO).install("firefox")
-        
         vp.Remover(REPO).remove("firefox", force=True)
-    
         vp.Remover(REPO).autoremove()
-        installed = vp.load_json(vp.INSTALLED_DB)
-        self.assertEqual(installed, {})
+        self.assertEqual(vp.load_json(vp.INSTALLED_DB), {})
 
-class TestRepositorySync(unittest.TestCase):
-
-    def test_sync_updates_repo(self):
-        fake_data = json.dumps({"pkg": {"version": "9.9", "deps": [], "url": "demo", "sha256": "demo"}}).encode()
-
-        with tempfile.TemporaryDirectory() as td:
-            orig_db = vp.REPO_DB
-            vp.REPO_DB = Path(td) / "repo.json"
-            vp.atomic_save_json(vp.REPO_DB, {})
-            try:
-                mock_resp = MagicMock()
-                mock_resp.__enter__ = lambda s: s
-                mock_resp.__exit__  = MagicMock(return_value=False)
-                mock_resp.status    = 200
-                mock_resp.read      = MagicMock(return_value=fake_data)
-
-                with patch("urllib.request.urlopen", return_value=mock_resp):
-                    repo = vp.Repository()
-                    repo.sync()
-
-                loaded = vp.load_json(vp.REPO_DB)
-                self.assertIn("pkg", loaded)
-                self.assertEqual(loaded["pkg"]["version"], "9.9")
-            finally:
-                vp.REPO_DB = orig_db
-
-    def test_sync_failure_uses_cache(self):
-        """A network error should not raise — it falls back to cached repo."""
-        with tempfile.TemporaryDirectory() as td:
-            orig_db = vp.REPO_DB
-            vp.REPO_DB = Path(td) / "repo.json"
-            vp.atomic_save_json(vp.REPO_DB, {"cached_pkg": {"version": "1.0", "deps": [], "url": "demo", "sha256": "demo"}})
-            try:
-                with patch("urllib.request.urlopen", side_effect=OSError("network error")):
-                    repo = vp.Repository()
-                    repo.sync()   
-
-            
-                loaded = vp.load_json(vp.REPO_DB)
-                self.assertIn("cached_pkg", loaded)
-            finally:
-                vp.REPO_DB = orig_db
-
-class TestVersionedDeps(unittest.TestCase):
-
-    def test_satisfied_constraint(self):
-        repo = {
-            "glibc": {"version": "2.38", "deps": [], "url": "demo", "sha256": "demo"},
-            "app":   {"version": "1.0",  "deps": ["glibc>=2.38"], "url": "demo", "sha256": "demo"},
-        }
-        plan = vp.DependencyResolver(repo).resolve("app")
-        self.assertEqual(plan, ["glibc", "app"])
-
-    def test_unsatisfied_constraint_raises(self):
-        repo = {
-            "glibc": {"version": "2.38", "deps": [], "url": "demo", "sha256": "demo"},
-            "app":   {"version": "1.0",  "deps": ["glibc>=2.40"], "url": "demo", "sha256": "demo"},
-        }
-        with self.assertRaises(vp.DependencyError):
-            vp.DependencyResolver(repo).resolve("app")
-
-    def test_reverse_deps_with_specifier(self):
-        repo = {
-            "glibc": {"version": "2.38", "deps": [], "url": "demo", "sha256": "demo"},
-            "app":   {"version": "1.0",  "deps": ["glibc>=2.38"], "url": "demo", "sha256": "demo"},
-        }
-        self.assertEqual(vp.DependencyResolver(repo).reverse_deps("glibc", {"app": {}}), ["app"])
-
-
-class TestUpgrader(unittest.TestCase):
-
-    def setUp(self):
-        self._td = tempfile.mkdtemp()
-        self._orig = {
-            k: getattr(vp, k)
-            for k in (
-                "ROOT", "CACHE_DIR", "DB_DIR", "TRANSACTION_DIR",
-                "LOCKFILE", "INSTALLED_DB", "FILES_DB", "REPO_DB", "SYSTEM_ROOT",
-            )
-        }
-        base = Path(self._td)
-        vp.ROOT = base
-        vp.CACHE_DIR = base / "cache"
-        vp.DB_DIR = base / "db"
-        vp.TRANSACTION_DIR = base / "transactions"
-        vp.LOCKFILE = base / "veropkg.lock"
-        vp.INSTALLED_DB = base / "db" / "installed.json"
-        vp.FILES_DB = base / "db" / "files.json"
-        vp.REPO_DB = base / "db" / "repo.json"
-        vp.SYSTEM_ROOT = base / "system"
-        vp.ensure_dirs()
-
-    def tearDown(self):
-        for k, v in self._orig.items():
-            setattr(vp, k, v)
-        import shutil
-        shutil.rmtree(self._td, ignore_errors=True)
-
-    def test_upgrade_package_and_orphan_cleanup(self):
+    def test_upgrade_updates_version_and_cleans_orphans(self) -> None:
         v1_repo = {"app": {"version": "1.0", "deps": [], "url": "demo", "sha256": "demo"}}
         vp.Installer(v1_repo).install("app")
 
-        # Add a synthetic old file owned by app to verify orphan cleanup
         old_file = vp.SYSTEM_ROOT / "usr/bin/app-old"
-        old_file.write_text("old")
+        old_file.write_text("old", encoding="utf-8")
         installed = vp.load_json(vp.INSTALLED_DB)
         files_db = vp.load_json(vp.FILES_DB)
         installed["app"]["files"].append(str(old_file))
@@ -656,109 +507,75 @@ class TestUpgrader(unittest.TestCase):
         self.assertFalse(old_file.exists())
         self.assertNotIn(str(old_file), vp.load_json(vp.FILES_DB))
 
-class TestSecurityHardening(unittest.TestCase):
 
-    def setUp(self):
-        self._td = tempfile.mkdtemp()
-        self._orig = {
-            k: getattr(vp, k)
-            for k in (
-                "ROOT", "CACHE_DIR", "DB_DIR", "TRANSACTION_DIR",
-                "LOCKFILE", "INSTALLED_DB", "FILES_DB", "REPO_DB", "SYSTEM_ROOT",
-            )
-        }
-        base = Path(self._td)
-        vp.ROOT = base
-        vp.CACHE_DIR = base / "cache"
-        vp.DB_DIR = base / "db"
-        vp.TRANSACTION_DIR = base / "transactions"
-        vp.LOCKFILE = base / "veropkg.lock"
-        vp.INSTALLED_DB = base / "db" / "installed.json"
-        vp.FILES_DB = base / "db" / "files.json"
-        vp.REPO_DB = base / "db" / "repo.json"
-        vp.SYSTEM_ROOT = base / "system"
-        vp.ensure_dirs()
+# ---------------------------------------------------------------------------
+# Repository sync & download security
+# ---------------------------------------------------------------------------
 
-    def tearDown(self):
-        for k, v in self._orig.items():
-            setattr(vp, k, v)
-        import shutil
-        shutil.rmtree(self._td, ignore_errors=True)
 
-    def test_real_url_requires_sha256(self):
-        bad_repo = {
-            "pkg": {"version": "1.0", "deps": [], "url": "https://example.com/pkg.vpkg", "sha256": "demo"},
-        }
+class TestRepositoryAndDownloadSecurity(IsolatedVeroPkgTestCase):
+
+    def test_sync_updates_repo(self) -> None:
+        payload = json.dumps({"pkg": {"version": "9.9", "deps": [], "url": "demo", "sha256": "demo"}}).encode()
+        resp = make_mock_response(body=payload)
+
+        with patch("urllib.request.urlopen", return_value=resp):
+            repo = vp.Repository()
+            repo.sync()
+
+        loaded = vp.load_json(vp.REPO_DB)
+        self.assertEqual(loaded["pkg"]["version"], "9.9")
+
+    def test_sync_failure_preserves_cached_repo(self) -> None:
+        vp.atomic_save_json(vp.REPO_DB, {"cached_pkg": {"version": "1.0", "deps": [], "url": "demo", "sha256": "demo"}})
+        with patch("urllib.request.urlopen", side_effect=OSError("network error")):
+            repo = vp.Repository()
+            repo.sync()
+
+        self.assertIn("cached_pkg", vp.load_json(vp.REPO_DB))
+
+    def test_sync_exceeding_max_repo_bytes_raises(self) -> None:
+        resp = make_mock_response(body=b"x" * (vp.MAX_REPO_BYTES + 1))
+        with patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(vp.SecurityError):
+                vp.Repository().sync()
+
+    def test_real_url_requires_sha256(self) -> None:
+        bad_repo = {"pkg": {"version": "1.0", "deps": [], "url": "https://example.com/pkg.vpkg", "sha256": "demo"}}
         with self.assertRaises(vp.ChecksumError):
             vp.Installer(bad_repo).install("pkg")
 
-    def test_download_exceeding_max_bytes_raises(self):
-        mock_resp = MagicMock()
-        mock_resp.__enter__ = lambda s: s
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_resp.headers = {"Content-Length": "9999"}
-        mock_resp.read = MagicMock(return_value=b"")
-
-        dest = Path(self._td) / "out.vpkg"
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+    def test_download_exceeding_max_bytes_raises(self) -> None:
+        resp = make_mock_response(headers={"Content-Length": "9999"})
+        dest = self.base_dir / "out.vpkg"
+        with patch("urllib.request.urlopen", return_value=resp):
             with self.assertRaises(vp.SecurityError):
                 vp._download_to_file("https://example.com/big.vpkg", dest, max_bytes=1024)
         self.assertFalse(dest.exists())
 
-    def test_sync_exceeding_max_repo_bytes_raises(self):
-        oversized = b"x" * (vp.MAX_REPO_BYTES + 1)
-        mock_resp = MagicMock()
-        mock_resp.__enter__ = lambda s: s
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_resp.status = 200
-        mock_resp.read = MagicMock(return_value=oversized)
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
-            with self.assertRaises(vp.SecurityError):
-                vp.Repository().sync()
+# ---------------------------------------------------------------------------
+# PackageBuilder, local install, clean, verify, and CLI
+# ---------------------------------------------------------------------------
 
 
-class TestPackageBuilderAndMaintenance(unittest.TestCase):
+class TestPackageBuilderAndMaintenance(IsolatedVeroPkgTestCase):
 
-    def setUp(self):
-        self._td = tempfile.mkdtemp()
-        self._orig = {
-            k: getattr(vp, k)
-            for k in (
-                "ROOT", "CACHE_DIR", "DB_DIR", "TRANSACTION_DIR",
-                "LOCKFILE", "INSTALLED_DB", "FILES_DB", "REPO_DB", "SYSTEM_ROOT",
-            )
-        }
-        base = Path(self._td)
-        vp.ROOT = base / "data"
-        vp.CACHE_DIR = vp.ROOT / "cache"
-        vp.DB_DIR = vp.ROOT / "db"
-        vp.TRANSACTION_DIR = vp.ROOT / "transactions"
-        vp.LOCKFILE = vp.ROOT / "veropkg.lock"
-        vp.INSTALLED_DB = vp.DB_DIR / "installed.json"
-        vp.FILES_DB = vp.DB_DIR / "files.json"
-        vp.REPO_DB = vp.DB_DIR / "repo.json"
-        vp.SYSTEM_ROOT = vp.ROOT / "system"
-        vp.ensure_dirs()
-
-    def tearDown(self):
-        for k, v in self._orig.items():
-            setattr(vp, k, v)
-        import shutil
-        shutil.rmtree(self._td, ignore_errors=True)
-
-    def test_build_and_install_local_vpkg(self):
-        src = Path(self._td) / "pkg_src"
+    def test_build_install_local_and_verify(self) -> None:
+        src = self.base_dir / "pkg_src"
         (src / "rootfs" / "usr" / "bin").mkdir(parents=True)
-        (src / "vero.json").write_text(json.dumps({
-            "name": "hello-vero",
-            "version": "1.2.3",
-            "deps": ["glibc"],
-            "description": "Hello package",
-        }))
-        (src / "rootfs" / "usr" / "bin" / "hello-vero").write_text("#!/bin/sh\necho hi\n")
+        (src / "vero.json").write_text(
+            json.dumps({
+                "name": "hello-vero",
+                "version": "1.2.3",
+                "deps": ["glibc"],
+                "description": "Hello package",
+            }),
+            encoding="utf-8",
+        )
+        (src / "rootfs" / "usr" / "bin" / "hello-vero").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
 
-        out_vpkg = Path(self._td) / "hello-vero-1.2.3.vpkg"
+        out_vpkg = self.base_dir / "hello-vero-1.2.3.vpkg"
         built_path, digest = vp.PackageBuilder.build(src, out_vpkg)
         self.assertTrue(built_path.exists())
         self.assertEqual(digest, vp.sha256sum(built_path))
@@ -772,31 +589,23 @@ class TestPackageBuilderAndMaintenance(unittest.TestCase):
 
         self.assertEqual(vp.verify_installed(), [])
         (vp.SYSTEM_ROOT / "usr/bin/hello-vero").unlink()
-        missing = vp.verify_installed("hello-vero")
-        self.assertEqual(len(missing), 1)
+        self.assertEqual(len(vp.verify_installed("hello-vero")), 1)
 
-    def test_clean_removes_cached_archives(self):
+    def test_clean_removes_cached_archives(self) -> None:
         vp.Installer(REPO).install("standalone")
         self.assertTrue(any(vp.CACHE_DIR.glob("*.vpkg")))
+
         removed, _ = vp.cmd_clean(include_transactions=True)
         self.assertGreaterEqual(removed, 1)
         self.assertEqual(list(vp.CACHE_DIR.glob("*.vpkg")), [])
 
-    def test_help_does_not_create_data_dir(self):
-        fresh_root = Path(self._td) / "should_not_exist"
-        vp.ROOT = fresh_root
-        vp.CACHE_DIR = fresh_root / "cache"
-        vp.DB_DIR = fresh_root / "db"
-        vp.TRANSACTION_DIR = fresh_root / "transactions"
-        vp.LOCKFILE = fresh_root / "veropkg.lock"
-        vp.INSTALLED_DB = vp.DB_DIR / "installed.json"
-        vp.FILES_DB = vp.DB_DIR / "files.json"
-        vp.REPO_DB = vp.DB_DIR / "repo.json"
-        vp.SYSTEM_ROOT = fresh_root / "system"
-
-        with patch("sys.stdout", new_callable=io.StringIO):
-            vp.main([])
+    def test_help_does_not_create_data_dir(self) -> None:
+        fresh_root = self.base_dir / "should_not_exist"
+        with isolated_veropkg_paths(fresh_root, init_dirs=False):
+            with patch("sys.stdout", new_callable=io.StringIO):
+                vp.main([])
         self.assertFalse(fresh_root.exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
