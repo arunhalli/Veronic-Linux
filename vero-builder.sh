@@ -22,6 +22,7 @@ set -euo pipefail
 # Configuration  (override via environment)
 # ---------------------------------------------------------------------------
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERO_NAME="${VERO_NAME:-Veronic Linux}"
 VERO_VERSION="${VERO_VERSION:-Rolling}"
 VERO_ROOT="${VERO_ROOT:-/tmp/veronic-build}"
@@ -29,7 +30,8 @@ VERO_ISO="${VERO_ISO:-veronic-latest.iso}"
 BUSYBOX_VERSION="${BUSYBOX_VERSION:-1.36.1}"
 ARCH="$(uname -m)"
 
-BUSYBOX_URL="https://busybox.net/downloads/binaries/${BUSYBOX_VERSION}-x86_64-linux-musl/busybox"
+BUSYBOX_URL="${BUSYBOX_URL:-https://busybox.net/downloads/binaries/${BUSYBOX_VERSION}-x86_64-linux-musl/busybox}"
+BUSYBOX_SHA256="${BUSYBOX_SHA256:-}"
 
 # ---------------------------------------------------------------------------
 # Colour helpers
@@ -66,7 +68,7 @@ trap _cleanup EXIT
 
 section "Dependency Check"
 
-REQUIRED_TOOLS=(wget chmod ln mkdir cat uname)
+REQUIRED_TOOLS=(wget chmod ln mkdir cat uname cpio gzip find du cut)
 OPTIONAL_TOOLS=(xorriso grub-mkrescue mksquashfs)
 
 for tool in "${REQUIRED_TOOLS[@]}"; do
@@ -109,10 +111,18 @@ info "Creating directory tree ..."
 mkdir -p "${VERO_ROOT}"/{bin,boot,dev,etc,home,lib,lib64,media,mnt,opt,\
 proc,root,run,sbin,srv,sys,tmp,usr,var,vero}
 mkdir -p "${VERO_ROOT}/usr"/{bin,lib,sbin,share,include}
-mkdir -p "${VERO_ROOT}/var"/{log,cache,run,tmp,spool/mail}
+mkdir -p "${VERO_ROOT}/var"/{log,cache,run,tmp,spool/mail,lib/veropkg/{cache,db,transactions,system}}
 mkdir -p "${VERO_ROOT}/etc"/{init.d,network,profile.d}
 mkdir -p "${VERO_ROOT}/boot"/{grub,isolinux}
 mkdir -p "${VERO_ROOT}/home/user"
+
+if [[ -f "${SCRIPT_DIR}/veropkg.py" ]]; then
+    cp "${SCRIPT_DIR}/veropkg.py" "${VERO_ROOT}/usr/bin/veropkg.py"
+fi
+if [[ -f "${SCRIPT_DIR}/veropkg" ]]; then
+    cp "${SCRIPT_DIR}/veropkg" "${VERO_ROOT}/usr/bin/veropkg"
+    chmod +x "${VERO_ROOT}/usr/bin/veropkg"
+fi
 
 chmod 1777 "${VERO_ROOT}/tmp"
 chmod 1777 "${VERO_ROOT}/var/tmp"
@@ -126,9 +136,18 @@ success "Directory tree created"
 # ---------------------------------------------------------------------------
 
 section "BusyBox"
+if [[ "${ARCH}" != "x86_64" && "${BUSYBOX_URL}" == *"x86_64-linux-musl"* ]]; then
+    warn "Host architecture is ${ARCH}, but default BUSYBOX_URL targets x86_64 (override BUSYBOX_URL to customize)."
+fi
 info "Downloading BusyBox ${BUSYBOX_VERSION} ..."
 
 if wget -qO "${VERO_ROOT}/bin/busybox" "${BUSYBOX_URL}"; then
+    if [[ -n "${BUSYBOX_SHA256}" ]]; then
+        command -v sha256sum &>/dev/null || error "sha256sum required when BUSYBOX_SHA256 is set"
+        echo "${BUSYBOX_SHA256}  ${VERO_ROOT}/bin/busybox" | sha256sum -c - >/dev/null \
+            || error "BusyBox SHA256 verification failed"
+        success "BusyBox SHA256 verified"
+    fi
     chmod +x "${VERO_ROOT}/bin/busybox"
     success "BusyBox installed"
 else
@@ -143,15 +162,18 @@ section "Core Utilities"
 info "Creating BusyBox symlinks ..."
 
 CORE_CMDS=(
-    sh ash bash ls cp mv rm cat echo mkdir rmdir
+    sh ash ls cp mv rm cat echo mkdir rmdir
     mount umount dmesg ps top ip ping hostname
     date dd df du grep sed awk cut sort uniq head tail wc
     tar gzip gunzip xz chmod chown ln find
-    ifconfig route udhcpc
-    init halt reboot poweroff
     login passwd su
     vi less more
     wget curl
+)
+
+SBIN_CMDS=(
+    getty init halt reboot poweroff
+    ifconfig route udhcpc
     modprobe lsmod
     fdisk mkfs.ext4
     syslogd klogd
@@ -159,14 +181,16 @@ CORE_CMDS=(
 
 for cmd in "${CORE_CMDS[@]}"; do
     ln -sf /bin/busybox "${VERO_ROOT}/bin/${cmd}" 2>/dev/null || true
-done
-
-# Aliases in /usr/bin → /bin
-for cmd in "${CORE_CMDS[@]}"; do
     ln -sf "/bin/${cmd}" "${VERO_ROOT}/usr/bin/${cmd}" 2>/dev/null || true
 done
 
-success "$(echo "${CORE_CMDS[@]}" | wc -w) commands linked"
+for cmd in "${SBIN_CMDS[@]}"; do
+    ln -sf /bin/busybox "${VERO_ROOT}/sbin/${cmd}" 2>/dev/null || true
+    ln -sf "/sbin/${cmd}" "${VERO_ROOT}/usr/sbin/${cmd}" 2>/dev/null || true
+    ln -sf /bin/busybox "${VERO_ROOT}/bin/${cmd}" 2>/dev/null || true
+done
+
+success "$(( ${#CORE_CMDS[@]} + ${#SBIN_CMDS[@]} )) commands linked"
 
 # ---------------------------------------------------------------------------
 # /etc/passwd, /etc/group, /etc/shadow (minimal)
@@ -325,7 +349,7 @@ fi
 echo ""
 echo "================================"
 echo " Welcome to Veronic Linux"
-echo " Type 'veropkg help' to begin"
+echo " Type 'veropkg --help' to begin"
 echo "================================"
 echo ""
 EOF
@@ -381,21 +405,21 @@ fi
 
 section "Initrd / Root Image"
 
+info "Building cpio initrd ..."
+(
+    cd "${VERO_ROOT}"
+    find . -not -path './boot*' \
+        | cpio -oH newc 2>/dev/null \
+        | gzip -9 > "${INITRD_DEST}"
+)
+success "cpio initrd created at ${INITRD_DEST}"
+
 if $HAVE_SQUASH; then
     info "Building squashfs root image ..."
     mksquashfs "${VERO_ROOT}" "${VERO_ROOT}/boot/root.squashfs" \
         -comp xz -noappend -e "${VERO_ROOT}/boot" \
         > /dev/null
     success "squashfs image created at ${VERO_ROOT}/boot/root.squashfs"
-else
-    info "Building cpio initrd ..."
-    (
-        cd "${VERO_ROOT}"
-        find . -not -path './boot*' \
-            | cpio -oH newc 2>/dev/null \
-            | gzip -9 > "${INITRD_DEST}"
-    )
-    success "cpio initrd created at ${INITRD_DEST}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -448,8 +472,7 @@ ISOL_CFG="${VERO_ROOT}/boot/isolinux/isolinux.cfg"
 
 # Copy isolinux.bin if syslinux is installed
 if command -v syslinux &>/dev/null; then
-    SYSLINUX_DIR="$(syslinux --version 2>&1 | grep -oP '/[^ ]+' | head -1 || true)"
-    for candidate in /usr/lib/syslinux /usr/share/syslinux; do
+    for candidate in /usr/lib/syslinux /usr/share/syslinux /usr/lib/ISOLINUX; do
         if [[ -f "${candidate}/isolinux.bin" ]]; then
             cp "${candidate}/isolinux.bin" "${VERO_ROOT}/boot/isolinux/"
             cp "${candidate}/ldlinux.c32"  "${VERO_ROOT}/boot/isolinux/" 2>/dev/null || true
@@ -493,8 +516,7 @@ if $HAVE_ISO && [[ -f "${KERNEL_DEST}" ]]; then
         "${VERO_ROOT}" \
         -- \
         -volid VERONIC \
-        -appid "${VERO_NAME} ${VERO_VERSION}" \
-        2>/dev/null
+        -appid "${VERO_NAME} ${VERO_VERSION}"
 
     ISO_SIZE="$(du -sh "${VERO_ISO}" | cut -f1)"
     success "ISO built: ${VERO_ISO}  (${ISO_SIZE})"
